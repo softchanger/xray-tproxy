@@ -124,6 +124,122 @@ download_file() {
     fi
 }
 
+# -------------------- Утилиты: jsonfilter / unzip / сборка config --------------------
+
+# Устанавливает утилиту jsonfilter, если её нет (нужна для разбора JSON GitHub API).
+ensure_jsonfilter() {
+    command -v jsonfilter >/dev/null 2>&1 && return 0
+
+    print_warning "Утилита jsonfilter не найдена, устанавливаем..."
+
+    if [ "$pkg_manager" = "opkg" ]; then
+        opkg update >/dev/null 2>&1
+        opkg install jsonfilter >/dev/null 2>&1 || return 1
+    else
+        apk add jsonfilter >/dev/null 2>&1 || return 1
+    fi
+
+    command -v jsonfilter >/dev/null 2>&1
+}
+
+# Проверяет наличие applet в busybox.
+busybox_has_applet() {
+    command -v busybox >/dev/null 2>&1 || return 1
+    busybox --list 2>/dev/null | grep -qx "$1"
+}
+
+# Распаковка zip-архива: используем busybox unzip (без установки отдельного пакета).
+do_unzip() {
+    if command -v unzip >/dev/null 2>&1; then
+        unzip "$@"
+    elif busybox_has_applet unzip; then
+        busybox unzip "$@"
+    else
+        return 127
+    fi
+}
+
+# Гарантирует наличие утилиты unzip (сначала busybox, затем пакет).
+ensure_unzip() {
+    if command -v unzip >/dev/null 2>&1 || busybox_has_applet unzip; then
+        return 0
+    fi
+
+    print_warning "Утилита unzip не найдена (busybox unzip недоступен), устанавливаем..."
+
+    if [ "$pkg_manager" = "opkg" ]; then
+        opkg update >/dev/null 2>&1
+        opkg install unzip >/dev/null 2>&1 || return 1
+    else
+        apk add unzip >/dev/null 2>&1 || return 1
+    fi
+
+    command -v unzip >/dev/null 2>&1 || busybox_has_applet unzip
+}
+
+# Проверка валидности скачанного geo-файла (.dat).
+# Невалидный файл (или скачивание с ошибкой) не должен заменять рабочий старый файл:
+# невалидный сохраняем как *.broken, а в лог сообщаем, что пользователю нужно обновить файл вручную.
+geodat_file_ok() {
+    _file="$1"
+
+    [ -f "$_file" ] || return 1
+
+    _size="$(wc -c < "$_file" 2>/dev/null | tr -d '[:space:]')"
+    [ -n "$_size" ] || return 1
+    [ "$_size" -gt 1024 ] 2>/dev/null || return 1
+
+    # HTML-страницы ошибок / редиректов не являются валидными geo-файлами.
+    if head -c 512 "$_file" 2>/dev/null | grep -qi 'doctype\|<html'; then
+        return 1
+    fi
+
+    return 0
+}
+
+# Сборка /etc/xray/config.json из шаблонов /etc/xray/confs/*.json.
+# Шаблоны - отдельные JSON-объекты, поэтому объединяем их в один валидный JSON-объект,
+# чтобы xray не выкидывал ошибку парсинга.
+build_xray_config_json() {
+    _cfg="/etc/xray/config.json"
+    _tmp="${_cfg}.tmp.$$"
+
+    if ! ls /etc/xray/confs/*.json >/dev/null 2>&1; then
+        print_warning "Шаблоны в /etc/xray/confs не найдены - ${_cfg} не создан."
+        rm -f "$_tmp"
+        return 1
+    fi
+
+    {
+        printf "{\n"
+        _first=1
+        for _t in /etc/xray/confs/*.json; do
+            [ -f "$_t" ] || continue
+            _inner="$(sed -e '1d' -e '$d' "$_t" 2>/dev/null | sed -e '/^[[:space:]]*\/\//d')"
+            [ -n "$_inner" ] || continue
+            if [ "$_first" -eq 1 ]; then
+                _first=0
+            else
+                printf ",\n"
+            fi
+            printf "%s" "$_inner"
+        done
+        printf "\n}\n"
+    } > "$_tmp" || { rm -f "$_tmp"; return 1; }
+
+    mv -f "$_tmp" "$_cfg"
+    print_success "Шаблон ${_cfg} собран из /etc/xray/confs."
+
+    if [ -x /usr/bin/xray ]; then
+        if /usr/bin/xray run -test -config "$_cfg" >/dev/null 2>&1; then
+            return 0
+        fi
+        print_warning "Шаблон ${_cfg} не прошёл проверку xray (возможно, нужны подстановки YOUR_UUID / YOUR_PBK / ...)."
+    fi
+
+    return 0
+}
+
 # -------------------- Получение URL ассета из последнего релиза GitHub --------------------
 
 # get_github_latest_asset <owner/repo> <asset_name> <out_var>
@@ -131,6 +247,10 @@ get_github_latest_asset() {
     repo="$1"
     asset="$2"
     out_var="$3"
+
+    if ! command -v jsonfilter >/dev/null 2>&1; then
+        ensure_jsonfilter || return 1
+    fi
 
     api="https://api.github.com/repos/${repo}/releases/latest"
     rfile="/tmp/xray-gh-release.json"
@@ -170,75 +290,88 @@ get_github_latest_asset() {
 # чтобы не оставить битый файл при обрыве связи.
 update_geodat_files() {
     target_dir="$1"
+    updated=0
     failed=0
-    url=""
+    failed_list=""
 
     mkdir -p "$target_dir"
 
     if ! command -v jsonfilter >/dev/null 2>&1; then
-        print_error "jsonfilter не найден, невозможно определить URL geo-файлов."
-        return 1
+        ensure_jsonfilter || {
+            print_error "jsonfilter не найден, невозможно определить URL geo-файлов."
+            return 1
+        }
     fi
 
     printf "\n  Скачиваем geo-файлы в %s (последние релизы)...\n" "$target_dir"
 
-    # geoip_v2fly.dat (v2fly/geoip -> geoip.dat)
-    if get_github_latest_asset "v2fly/geoip" "geoip.dat" url; then
-        if download_file "$url" "$target_dir/geoip_v2fly.dat.tmp" && mv "$target_dir/geoip_v2fly.dat.tmp" "$target_dir/geoip_v2fly.dat"; then
-            print_success "geoip_v2fly.dat скачан."
-        else
-            rm -f "$target_dir/geoip_v2fly.dat.tmp"
-            print_error "Не удалось скачать geoip_v2fly.dat."
-            failed=1
+    update_one_geodat() {
+        _name="$1"
+        _repo="$2"
+        _asset="$3"
+        _url=""
+        _tmp="$target_dir/${_name}.tmp.$$"
+        _broken="$target_dir/${_name}.broken"
+
+        if ! get_github_latest_asset "$_repo" "$_asset" _url; then
+            print_error "Не удалось получить URL geo-файла ${_name} (${_repo}/${_asset})."
+            failed=$((failed + 1))
+            failed_list="${failed_list} ${_name}"
+            return 0
         fi
-    else
-        print_error "Не найден ассет geoip.dat в v2fly/geoip."
-        failed=1
-    fi
+
+        rm -f "$_tmp"
+
+        if ! download_file "$_url" "$_tmp" || ! geodat_file_ok "$_tmp"; then
+            if [ -s "$_tmp" ]; then
+                mv -f "$_tmp" "$_broken" 2>/dev/null
+                print_error "Скачанный файл ${_name} не прошёл проверку валидности."
+                print_error "Записан как ${_broken}: не заменяем рабочий ${_name}."
+                print_error "Пользователь должен самостоятельно обновить файл ${_name}."
+            else
+                rm -f "$_tmp"
+            fi
+            print_error "Не удалось обновить geo-файл ${_name}."
+            failed=$((failed + 1))
+            failed_list="${failed_list} ${_name}"
+            return 0
+        fi
+
+        if mv -f "$_tmp" "$target_dir/${_name}"; then
+            print_success "geo-файл ${_name} обновлён."
+            updated=$((updated + 1))
+        else
+            rm -f "$_tmp"
+            print_error "Не удалось установить geo-файл ${_name}."
+            failed=$((failed + 1))
+            failed_list="${failed_list} ${_name}"
+        fi
+    }
+
+    # geoip_v2fly.dat (v2fly/geoip -> geoip.dat)
+    update_one_geodat "geoip_v2fly.dat" "v2fly/geoip" "geoip.dat"
 
     # geosite_v2fly.dat (v2fly/domain-list-community -> dlc.dat)
-    if get_github_latest_asset "v2fly/domain-list-community" "dlc.dat" url; then
-        if download_file "$url" "$target_dir/geosite_v2fly.dat.tmp" && mv "$target_dir/geosite_v2fly.dat.tmp" "$target_dir/geosite_v2fly.dat"; then
-            print_success "geosite_v2fly.dat скачан."
-        else
-            rm -f "$target_dir/geosite_v2fly.dat.tmp"
-            print_error "Не удалось скачать geosite_v2fly.dat."
-            failed=1
-        fi
-    else
-        print_error "Не найден ассет dlc.dat в v2fly/domain-list-community."
-        failed=1
-    fi
+    update_one_geodat "geosite_v2fly.dat" "v2fly/domain-list-community" "dlc.dat"
 
     # geoip_zkeenip.dat (jameszeroX/zkeen-ip -> zkeenip.dat)
-    if get_github_latest_asset "jameszeroX/zkeen-ip" "zkeenip.dat" url; then
-        if download_file "$url" "$target_dir/geoip_zkeenip.dat.tmp" && mv "$target_dir/geoip_zkeenip.dat.tmp" "$target_dir/geoip_zkeenip.dat"; then
-            print_success "geoip_zkeenip.dat скачан."
-        else
-            rm -f "$target_dir/geoip_zkeenip.dat.tmp"
-            print_error "Не удалось скачать geoip_zkeenip.dat."
-            failed=1
-        fi
-    else
-        print_error "Не найден ассет zkeenip.dat в jameszeroX/zkeen-ip."
-        failed=1
-    fi
+    update_one_geodat "geoip_zkeenip.dat" "jameszeroX/zkeen-ip" "zkeenip.dat"
 
     # geosite_zkeen.dat (jameszeroX/zkeen-domains -> zkeen.dat)
-    if get_github_latest_asset "jameszeroX/zkeen-domains" "zkeen.dat" url; then
-        if download_file "$url" "$target_dir/geosite_zkeen.dat.tmp" && mv "$target_dir/geosite_zkeen.dat.tmp" "$target_dir/geosite_zkeen.dat"; then
-            print_success "geosite_zkeen.dat скачан."
-        else
-            rm -f "$target_dir/geosite_zkeen.dat.tmp"
-            print_error "Не удалось скачать geosite_zkeen.dat."
-            failed=1
+    update_one_geodat "geosite_zkeen.dat" "jameszeroX/zkeen-domains" "zkeen.dat"
+
+    if [ "$updated" -gt 0 ]; then
+        if [ "$failed" -gt 0 ]; then
+            print_warning "Часть geo-файлов обновлена, часть не обновлена. Требует ручного обновления:${failed_list}"
         fi
-    else
-        print_error "Не найден ассет zkeen.dat в jameszeroX/zkeen-domains."
-        failed=1
+        return 0
     fi
 
-    return "$failed"
+    if [ "$failed" -gt 0 ]; then
+        print_error "Не удалось обновить ни один geo-файл (dat). Возможно, недоступен интернет."
+    fi
+
+    return 1
 }
 
 # -------------------- Задача cron автообновления geo-файлов --------------------
@@ -248,7 +381,7 @@ update_geodat_files() {
 setup_cron_geodat() {
     script_path="$1"
     cron_file="/etc/crontabs/root"
-    cron_entry="0 4 * * * $script_path --update-geodat >> /var/log/xray-geoupdate.log 2>&1"
+    cron_entry="0 4 * * * \"$script_path\" --update-geodat >> /var/log/xray-geoupdate.log 2>&1"
     tmp=""
 
     [ -n "$script_path" ] || {
@@ -292,8 +425,14 @@ setup_cron_geodat() {
 # Запускается задачей cron (--update-geodat): обновляет geo-файлы до
 # последних версий и перезапускает xray-tproxy, чтобы новые базы вступили в силу.
 if [ "$1" = "--update-geodat" ]; then
+    printf "=== %s Запуск автообновления geo-файлов ===\n" "$(date '+%Y-%m-%d %H:%M:%S')"
     update_geodat_files /usr/share/xray
     rc=$?
+    if [ "$rc" -eq 0 ]; then
+        printf "=== %s Автообновление geo-файлов завершено успешно ===\n" "$(date '+%Y-%m-%d %H:%M:%S')"
+    else
+        printf "=== %s Автообновление geo-файлов завершено с ошибками ===\n" "$(date '+%Y-%m-%d %H:%M:%S')"
+    fi
     if pidof xray >/dev/null 2>&1; then
         /etc/init.d/xray-tproxy restart >/dev/null 2>&1 || print_warning "Не удалось перезапустить xray-tproxy после обновления geo-файлов."
     fi
@@ -423,19 +562,14 @@ install_xray() {
         return 1
     fi
 
-    if ! command -v jsonfilter >/dev/null 2>&1; then
-        print_error "Не найдена утилита jsonfilter (установите пакет jsonfilter)."
+    if ! ensure_jsonfilter; then
+        print_error "Не удалось установить утилиту jsonfilter."
         return 1
     fi
 
-    if ! command -v unzip >/dev/null 2>&1; then
-        print_warning "Утилита unzip не найдена, устанавливаем..."
-
-        if [ "$pkg_manager" = "opkg" ]; then
-            opkg update && opkg install unzip || return 1
-        else
-            apk add unzip || return 1
-        fi
+    if ! ensure_unzip; then
+        print_error "Не удалось получить утилиту unzip."
+        return 1
     fi
 
     while true; do
@@ -550,7 +684,7 @@ install_xray() {
 
     mkdir -p "$tmp_dir/unpacked"
 
-    if ! unzip -o "$tmp_dir/xray.zip" xray \
+    if ! do_unzip -o "$tmp_dir/xray.zip" xray \
         -d "$tmp_dir/unpacked" >/dev/null 2>&1; then
         print_error "Не удалось распаковать архив Xray."
         return 1
@@ -646,11 +780,43 @@ else
     fi
 fi
 
+# Настраивает dnsmasq (/etc/config/dhcp) на отправку DNS-запросов в dnscrypt-proxy2.
+# Настройка выполняется через uci (а не дописыванием строк в конец файла), чтобы опции
+# попадали в нужный раздел config dnsmasq и не ломали конфиг.
+configure_dnsmasq_for_dnscrypt() {
+    if [ ! -f /etc/config/dhcp ]; then
+        print_warning "/etc/config/dhcp не найден - настройка dnsmasq пропущена."
+        return 1
+    fi
+
+    if ! command -v uci >/dev/null 2>&1; then
+        print_warning "uci не найден - настройка /etc/config/dhcp пропущена."
+        return 1
+    fi
+
+    uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1 || uci -q add dhcp dnsmasq >/dev/null 2>&1
+    uci -q set "dhcp.@dnsmasq[0].noresolv=1" >/dev/null 2>&1
+    uci -q set "dhcp.@dnsmasq[0].cachesize=0" >/dev/null 2>&1
+    uci -q del_list "dhcp.@dnsmasq[0].server=127.0.0.53" >/dev/null 2>&1
+    uci -q add_list "dhcp.@dnsmasq[0].server=127.0.0.53" >/dev/null 2>&1
+    uci commit dhcp >/dev/null 2>&1
+
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+
+    print_success "dnsmasq настроен: noresolv=1, server=127.0.0.53, cachesize=0."
+    return 0
+}
+
 # -------------------- dnscrypt-proxy2 --------------------
 
-printf "\n  Установить ${yellow}dnscrypt-proxy2${reset} (рекомендуется)? [Y/n]: "
-read -r dnscrypt_choice
-[ -z "$dnscrypt_choice" ] && dnscrypt_choice="y"
+if [ "$offline" -eq 1 ]; then
+    print_warning "Оффлайн-режим: установка dnscrypt-proxy2 пропущена."
+    dnscrypt_choice="n"
+else
+    printf "\n  Установить ${yellow}dnscrypt-proxy2${reset} (рекомендуется)? [Y/n]: "
+    read -r dnscrypt_choice
+    [ -z "$dnscrypt_choice" ] && dnscrypt_choice="y"
+fi
 
 dnscrypt_installed=0
 
@@ -801,27 +967,47 @@ key = ""
 EOF
     print_success "Конфигурация dnscrypt-proxy2 записана в /etc/dnscrypt-proxy2/dnscrypt-proxy.toml."
 
-    # Настройка /etc/config/dhcp.
-    if [ -f /etc/config/dhcp ]; then
-        grep -q "option noresolv '1'" /etc/config/dhcp || {
-            printf "\noption noresolv '1'\n" >> /etc/config/dhcp
-        }
-        grep -q "list server '127.0.0.53'" /etc/config/dhcp || {
-            printf "list server '127.0.0.53'\n" >> /etc/config/dhcp
-        }
-        grep -q "option cachesize '0'" /etc/config/dhcp || {
-            printf "option cachesize '0'\n" >> /etc/config/dhcp
-        }
-    else
-        cat > /etc/config/dhcp <<'EOF'
-config dnsmasq
-    option noresolv '1'
-    list server '127.0.0.53'
-    option cachesize '0'
-EOF
-    fi
-    print_success "В /etc/config/dhcp включены noresolv, server 127.0.0.53 и cachesize 0."
+    configure_dnsmasq_for_dnscrypt
+else
+    print_info "DNS остаётся на dnsmasq: /etc/config/dhcp не изменён (по умолчанию), dnsmasq слушает и сам отправляет запросы."
 fi
+
+# Готовит wget с поддержкой SSL для репозитория nfqws2:
+# устанавливает wget-ssl и удаляет wget-nossl (если он установлен).
+prepare_wget_ssl() {
+    if [ "$pkg_manager" = "opkg" ]; then
+        opkg update >/dev/null 2>&1
+
+        if opkg list-installed 2>/dev/null | grep -q '^wget-nossl'; then
+            opkg install wget-ssl >/dev/null 2>&1
+            opkg remove wget-nossl >/dev/null 2>&1
+        else
+            opkg install wget-ssl >/dev/null 2>&1
+        fi
+
+        if opkg list-installed 2>/dev/null | grep -q '^wget-ssl'; then
+            return 0
+        fi
+    else
+        if apk info -e wget-nossl >/dev/null 2>&1; then
+            apk add wget-ssl >/dev/null 2>&1
+            apk del wget-nossl >/dev/null 2>&1
+        else
+            apk add wget-ssl >/dev/null 2>&1
+        fi
+
+        if apk info -e wget-ssl >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+
+    # Если пакет называется иначе, но wget уже создан с SSL - считаем успехом.
+    if wget --version 2>/dev/null | grep -qi 'ssl'; then
+        return 0
+    fi
+
+    return 1
+}
 
 # -------------------- nfqws2 --------------------
 
@@ -831,26 +1017,33 @@ read -r nfqws_choice
 
 case "$nfqws_choice" in
     y|Y)
-        if [ "$pkg_manager" = "opkg" ]; then
-            print_info "Установка nfqws2 через opkg (OpenWrt)..."
-            wget -O /tmp/nfqws2-keenetic.pub "https://nfqws.github.io/nfqws2-keenetic/openwrt/nfqws2-keenetic.pub" 2>/dev/null && \
-                opkg-key add /tmp/nfqws2-keenetic.pub 2>/dev/null || true
-            echo "src/gz nfqws2-keenetic https://nfqws.github.io/nfqws2-keenetic/openwrt" > /etc/opkg/nfqws2-keenetic.conf
-            opkg update && opkg install nfqws2-keenetic || {
-                print_error "Не удалось установить nfqws2 через opkg."
-            }
+        if [ "$offline" -eq 1 ]; then
+            print_warning "Оффлайн-режим: установка nfqws2 пропущена."
+        elif ! prepare_wget_ssl; then
+            print_error "Не удалось подготовить wget-ssl / удалить wget-nossl."
+            print_error "Установка nfqws2 пропущена - продолжаем установку xray-tproxy."
         else
-            print_info "Установка nfqws2 через apk (OpenWrt 25.xx / snapshot)..."
-            wget -O /etc/apk/keys/nfqws2-keenetic.pem "https://nfqws.github.io/nfqws2-keenetic/openwrt/nfqws2-keenetic.pem" 2>/dev/null || true
-            echo "https://nfqws.github.io/nfqws2-keenetic/openwrt/packages.adb" > /etc/apk/repositories.d/nfqws2-keenetic.list
-            apk --update-cache add nfqws2-keenetic || {
-                print_error "Не удалось установить nfqws2 через apk."
-            }
-        fi
-        if command -v nfqws2 >/dev/null 2>&1 || opkg list-installed nfqws2-keenetic >/dev/null 2>&1 || apk info -e nfqws2-keenetic >/dev/null 2>&1; then
-            print_success "nfqws2 установлен."
-        else
-            print_warning "nfqws2 не найден после установки."
+            if [ "$pkg_manager" = "opkg" ]; then
+                print_info "Установка nfqws2 через opkg (OpenWrt)..."
+                wget -O /tmp/nfqws2-keenetic.pub "https://nfqws.github.io/nfqws2-keenetic/openwrt/nfqws2-keenetic.pub" 2>/dev/null && \
+                    opkg-key add /tmp/nfqws2-keenetic.pub 2>/dev/null || true
+                echo "src/gz nfqws2-keenetic https://nfqws.github.io/nfqws2-keenetic/openwrt" > /etc/opkg/nfqws2-keenetic.conf
+                opkg update && opkg install nfqws2-keenetic || {
+                    print_error "Не удалось установить nfqws2 через opkg."
+                }
+            else
+                print_info "Установка nfqws2 через apk (OpenWrt 25.xx / snapshot)..."
+                wget -O /etc/apk/keys/nfqws2-keenetic.pem "https://nfqws.github.io/nfqws2-keenetic/openwrt/nfqws2-keenetic.pem" 2>/dev/null || true
+                echo "https://nfqws.github.io/nfqws2-keenetic/openwrt/packages.adb" > /etc/apk/repositories.d/nfqws2-keenetic.list
+                apk --update-cache add nfqws2-keenetic || {
+                    print_error "Не удалось установить nfqws2 через apk."
+                }
+            fi
+            if command -v nfqws2 >/dev/null 2>&1 || opkg list-installed nfqws2-keenetic >/dev/null 2>&1 || apk info -e nfqws2-keenetic >/dev/null 2>&1; then
+                print_success "nfqws2 установлен."
+            else
+                print_warning "nfqws2 не найден после установки."
+            fi
         fi
         ;;
     *)
@@ -858,9 +1051,38 @@ case "$nfqws_choice" in
         ;;
 esac
 
+
+# -------------------- Автообновление geo-файлов --------------------
+
+printf "\n  Включить автообновление geo-файлов (cron, ежедневно в 04:00)? [Y/n]: "
+read -r geodat_autoupdate_choice
+[ -z "$geodat_autoupdate_choice" ] && geodat_autoupdate_choice="y"
+
+case "$geodat_autoupdate_choice" in
+    n|N)
+        geodat_autoupdate=0
+        print_warning "Автообновление geo-файлов отключено."
+        ;;
+    *)
+        geodat_autoupdate=1
+        print_success "Автообновление geo-файлов включено (cron, ежедневно в 04:00)."
+        ;;
+esac
+
+xray_installer_path="${install_script_path:-/usr/bin/xray-tproxy-install.sh}"
+
+if [ -z "$install_script_path" ]; then
+    print_warning "Путь к скрипту не определён (например, запуск через curl | sh)."
+    print_warning "Для работы автообновления cron сохраните скрипт постоянно, например:"
+    print_info "  cp xray-tproxy-install.sh /usr/bin/xray-tproxy-install.sh && chmod +x /usr/bin/xray-tproxy-install.sh"
+fi
+
 # -------------------- Init-скрипт /etc/init.d/xray-tproxy --------------------
 
-cat > /etc/init.d/xray-tproxy <<'EOF'
+_xray_init_tmp="/etc/init.d/xray-tproxy.tmp.$$"
+_xray_init_out="/etc/init.d/xray-tproxy.tmp.$$.new"
+
+cat > "$_xray_init_tmp" <<'EOF'
 #!/bin/sh /etc/rc.common
 
 USE_PROCD=1
@@ -872,6 +1094,57 @@ CONF="xray"
 PROG="/usr/bin/xray"
 NFT_TABLE="xray_tproxy"
 NFT_FILE="/etc/xray/tproxy.nft"
+
+# Путь к установщику (используется задачей cron автообновления geo-файлов).
+XRAY_INSTALLER="__XRAY_INSTALLER__"
+
+# Автообновление geo-файлов: 1 - включено, 0 - выключено.
+# Чтобы изменить вручную: поправьте переменную и перезапустите сервис.
+GEODAT_AUTOUPDATE="__GEODAT_AUTOUPDATE__"
+
+GEODAT_CRON_FILE="/etc/crontabs/root"
+GEODAT_CRON_ENTRY="0 4 * * * \"${XRAY_INSTALLER}\" --update-geodat >> /var/log/xray-geoupdate.log 2>&1"
+
+# Записывает задачу cron автообновления geo-файлов (перезаписывает старые).
+xray_geodat_cron_write() {
+    [ -n "$XRAY_INSTALLER" ] || return 1
+    [ "$GEODAT_AUTOUPDATE" = "1" ] || return 0
+
+    local cron_file tmp
+    cron_file="/etc/crontabs/root"
+    tmp="${cron_file}.xray-tproxy.tmp.$$"
+
+    mkdir -p /etc/crontabs 2>/dev/null
+    touch "$cron_file" 2>/dev/null || { rm -f "$tmp"; return 1; }
+
+    awk 'index($0, "--update-geodat") == 0' "$cron_file" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    printf "%s\n" "$GEODAT_CRON_ENTRY" >> "$tmp" || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$cron_file" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    chmod 644 "$cron_file" 2>/dev/null
+
+    if [ -x /etc/init.d/cron ]; then
+        /etc/init.d/cron enable >/dev/null 2>&1
+        /etc/init.d/cron start >/dev/null 2>&1
+    elif command -v crond >/dev/null 2>&1; then
+        crond >/dev/null 2>&1
+    fi
+    return 0
+}
+
+# Удаляет задачу cron автообновления geo-файлов.
+xray_geodat_cron_remove() {
+    [ "$GEODAT_AUTOUPDATE" = "1" ] && return 0
+    [ -f "/etc/crontabs/root" ] || return 0
+
+    local cron_file tmp
+    cron_file="/etc/crontabs/root"
+    tmp="${cron_file}.xray-tproxy.tmp.$$"
+
+    awk 'index($0, "--update-geodat") == 0' "$cron_file" > "$tmp" 2>/dev/null
+    mv "$tmp" "$cron_file" 2>/dev/null
+    chmod 644 "$cron_file" 2>/dev/null
+    return 0
+}
 
 start_service() {
    config_load "$CONF"
@@ -976,6 +1249,13 @@ start_service() {
    procd_set_param respawn
 
    procd_close_instance
+
+   # --- 7. Автообновление geo-файлов (cron) ---
+   if [ "$GEODAT_AUTOUPDATE" = "1" ]; then
+       xray_geodat_cron_write
+   else
+       xray_geodat_cron_remove
+   fi
 }
 
 stop_service() {
@@ -995,7 +1275,19 @@ service_triggers() {
    procd_add_reload_trigger "$CONF"
 }
 EOF
-chmod +x /etc/init.d/xray-tproxy
+
+
+if sed -e "s|__XRAY_INSTALLER__|${xray_installer_path}|g" \
+        -e "s|__GEODAT_AUTOUPDATE__|${geodat_autoupdate}|g" \
+        "$_xray_init_tmp" > "$_xray_init_out" 2>/dev/null && \
+   mv -f "$_xray_init_out" /etc/init.d/xray-tproxy; then
+    chmod +x /etc/init.d/xray-tproxy
+else
+    rm -f "$_xray_init_tmp" "$_xray_init_out"
+    print_warning "Не удалось подставить путь к скрипту и флаг автообновления в init-скрипт."
+fi
+rm -f "$_xray_init_tmp"
+rm -f "$_xray_init_out"
 print_success "Init-скрипт создан: /etc/init.d/xray-tproxy."
 
 # -------------------- /etc/xray/tproxy.nft --------------------
@@ -1087,6 +1379,7 @@ read -r xray_conf_choice
 
 case "$xray_conf_choice" in
     n|N)
+        xray_use_confdir=0
         cat > /etc/config/xray <<'EOF'
 config xray 'enabled'
 	option enabled '1'
@@ -1101,6 +1394,7 @@ EOF
         print_success "Конфигурация Xray записана в /etc/config/xray (один файл: /etc/xray/config.json)."
         ;;
     *)
+        xray_use_confdir=1
         cat > /etc/config/xray <<'EOF'
 config xray 'enabled'
 	option enabled '1'
@@ -1120,18 +1414,33 @@ esac
 
 if [ "$offline" -eq 1 ]; then
     print_warning "Пропущена загрузка geo-файлов (оффлайн-режим)."
-    print_warning "Автообновление geo-файлов по cron не настроено."
 else
     update_geodat_files /usr/share/xray || print_warning "Некоторые geo-файлы не удалось скачать."
-    setup_cron_geodat "$install_script_path"
+fi
+
+if [ "$geodat_autoupdate" -eq 1 ]; then
+    if [ "$offline" -eq 1 ]; then
+        print_warning "Оффлайн-режим: задача cron автообновления geo-файлов не создана."
+    elif [ -n "$install_script_path" ] && [ -f "$install_script_path" ]; then
+        setup_cron_geodat "$install_script_path"
+    else
+        print_warning "Не удалось определить путь к скрипту - задача cron автообновления geo-файлов не создана."
+        print_info "Добавьте её вручную в /etc/crontabs/root (пример):"
+        print_info "  0 4 * * * \"<путь к xray-tproxy-install.sh>\" --update-geodat >> /var/log/xray-geoupdate.log 2>&1"
+    fi
+else
+    print_info "Автообновление geo-файлов отключено (переменная GEODAT_AUTOUPDATE в /etc/init.d/xray-tproxy)."
 fi
 
 # -------------------- Ядерные модули --------------------
 
 printf "\n  Устанавливаем ядерные модули для TPROXY...\n"
 
-if [ "$pkg_manager" = "apk" ]; then
-    apk add kmod-nf-tproxy kmod-nft-tproxy || print_warning "Не удалось установить кемоды через apk."
+if [ "$pkg_manager" = "opkg" ]; then
+    opkg update >/dev/null 2>&1
+    opkg install kmod-nf-tproxy kmod-nft-tproxy || print_warning "Не удалось установить kmod-пакеты через opkg."
+elif [ "$pkg_manager" = "apk" ]; then
+    apk add kmod-nf-tproxy kmod-nft-tproxy || print_warning "Не удалось установить kmod-пакеты через apk."
 fi
 
 modprobe nf_tproxy_ipv4 2>/dev/null || print_warning "modprobe nf_tproxy_ipv4 не выполнен (модуль может быть уже загружен или отсутствовать)."
@@ -1340,6 +1649,11 @@ EOF
 
 print_success "Конфигурационные файлы Xray созданы в /etc/xray/confs."
 
+if [ "$xray_use_confdir" -eq 0 ]; then
+    printf "\n  Создаём ${yellow}/etc/xray/config.json${reset} из шаблонов...\n"
+    build_xray_config_json
+fi
+
 # -------------------- Проверка init-скрипта --------------------
 
 printf "\n  Проверяем запуск init-скрипта /etc/init.d/xray-tproxy...\n"
@@ -1368,15 +1682,22 @@ printf "  Geo-файлы:   /usr/share/xray\n"
 printf "  nft rules:   /etc/xray/tproxy.nft\n"
 printf "  Init-скрипт: /etc/init.d/xray-tproxy\n"
 printf "  Логи:        /var/log/xray\n"
-printf "  Автообновление geo-файлов: cron task (ежедневно 04:00) -> /etc/crontabs/root\n"
+if [ "$geodat_autoupdate" -eq 1 ]; then
+    printf "  Автообновление geo-файлов: включено (cron, ежедневно 04:00; выключить - GEODAT_AUTOUPDATE=\"0\" в /etc/init.d/xray-tproxy).\n"
+else
+    printf "  Автообновление geo-файлов: выключено (включить - GEODAT_AUTOUPDATE=\"1\" в /etc/init.d/xray-tproxy).\n"
+fi
 
 if [ "$dnscrypt_installed" -eq 1 ]; then
     printf "  dnscrypt:    /etc/dnscrypt-proxy2/dnscrypt-proxy.toml (включён)\n"
 fi
 
 printf "\n  Отредактируйте конфигурацию Xray по адресу:\n"
-printf "    confdir:  /etc/xray/confs\n"
-printf "    или      conffile: /etc/xray/config.json\n"
+if [ "$xray_use_confdir" -eq 0 ]; then
+    printf "    config.json: /etc/xray/config.json\n"
+else
+    printf "    confdir:     /etc/xray/confs\n"
+fi
 printf "  Затем запустите: /etc/init.d/xray-tproxy enable && /etc/init.d/xray-tproxy start\n\n"
 
 exit 0

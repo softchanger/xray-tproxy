@@ -25,6 +25,7 @@ The script then asks a few questions (you can press Enter everywhere to accept t
 4. Install `dnscrypt-proxy2` — recommended.
 5. Install `nfqws2`.
 6. Xray configuration: folder `/etc/xray/confs` or a single file `/etc/xray/config.json`.
+7. Enable geo file auto-updates (cron, daily at 04:00) — default `Y`.
 
 After installation, edit the connection parameters in `/etc/xray/confs/04_outbounds.json` (it contains a template with `YOUR_UUID`, `YOUR_PBK`, `YOUR_SNI`, `YOUR_SID`, `YOUR_HOST`, `YOUR_HOST_IP`, `YOUR_SPX`) and start the service:
 
@@ -48,7 +49,8 @@ Logs: `/var/log/xray/access.log`, `/var/log/xray/error.log`.
 | `/var/log/xray/` | access and error logs |
 | `/var/log/xray-geoupdate.log` | log of automatic geo file updates (cron job) |
 | `/etc/dnscrypt-proxy2/dnscrypt-proxy.toml` | dnscrypt-proxy2 config (DoH: Google/Cloudflare, listens on `127.0.0.53:53`) |
-| `/etc/config/dhcp` | appends `noresolv`, `server 127.0.0.53`, `cachesize 0` |
+| `/etc/config/dhcp` | configured via `uci` when `dnscrypt-proxy2` is enabled: `noresolv=1`, `server 127.0.0.53`, `cachesize=0`. If dnscrypt is not used, it is left unchanged, dnsmasq listens and sends DNS requests itself |
+| `/etc/xray/config.json` | assembled automatically from the `/etc/xray/confs/*.json` templates (only when the "single file" mode is chosen, not the folder mode) |
 
 Routing in the config: ads and analytics → `block`, RU/YouTube and torrent → `direct`, everything else → `proxy`.
 
@@ -61,11 +63,28 @@ On installation the geodat files are downloaded from the latest GitHub releases:
 - `geoip_zkeenip.dat` — [jameszeroX/zkeen-ip](https://github.com/jameszeroX/zkeen-ip)
 - `geosite_zkeen.dat` — [jameszeroX/zkeen-domains](https://github.com/jameszeroX/zkeen-domains)
 
-The script automatically creates a **cron** job that, every day at **04:00 local time**, checks the releases and updates all geo files to their latest versions, then restarts the `xray-tproxy` service so the new databases take effect. The job is written to `/etc/crontabs/root`:
+The script automatically creates a **cron** job that, every day at **04:00 local time**, checks the releases and updates all geo files to their latest versions, then restarts the `xray-tproxy` service so the new databases take effect. During installation you are asked whether to enable auto-updates (default: yes). If you answer `n`, no job is created.
+
+The cron job is stored in the init script `/etc/init.d/xray-tproxy` (written to `/etc/crontabs/root`), so after a router reboot the auto-update is restored automatically together with `xray` and the tproxy rules. The path to the script in the job is taken in quotes:
 
 ```sh
-0 4 * * * <path to xray-tproxy-install.sh> --update-geodat >> /var/log/xray-geoupdate.log 2>&1
+0 4 * * * "<path to xray-tproxy-install.sh>" --update-geodat >> /var/log/xray-geoupdate.log 2>&1
 ```
+
+To enable or disable auto-updates manually, edit the `GEODAT_AUTOUPDATE` variable in `/etc/init.d/xray-tproxy` (`1` — enabled, `0` — disabled) and restart the service:
+
+```sh
+# GEODAT_AUTOUPDATE="0"
+/etc/init.d/xray-tproxy restart
+```
+
+Every downloaded `.dat` file is validated (size, no HTML error pages). An invalid file **does not replace** the working one: it is saved with a `.broken` suffix in its name, and an error is logged telling the user to update that file manually.
+
+Logging behaviour:
+
+- all files updated — success is logged;
+- some updated, some invalid/failed — the log lists the files that require manual update (normal situation);
+- no file updated (e.g. no internet) — the log reports that all geo files could not be updated.
 
 You can also update the geo files manually at any time:
 
