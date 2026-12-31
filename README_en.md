@@ -4,6 +4,9 @@
 
 Interactive installer for **Xray + TPROXY** on OpenWrt (BusyBox `ash`, package managers `opkg` / `apk`). Installs the Xray core, a transparent proxy configuration via nftables TPROXY, and optionally `dnscrypt-proxy2` and `nfqws2`.
 
+> ⚠️ The script targets **vanilla OpenWrt** and has not been tested on other OpenWrt builds
+> (ImmortalWrt, various forks, vendor firmware based on OpenWrt, etc.).
+
 ## Requirements
 
 - OpenWrt, SSH access as `root`
@@ -22,10 +25,12 @@ The script then asks a few questions (you can press Enter everywhere to accept t
 1. **Install** (item 1) or **remove** (item 2).
 2. Xray version: `Stable` or `Pre-release`.
 3. IPv4 address of the proxy server to exclude from routing (can be skipped).
-4. Install `dnscrypt-proxy2` — recommended.
-5. Install `nfqws2`.
-6. Xray configuration: folder `/etc/xray/confs` or a single file `/etc/xray/config.json`.
-7. Enable geo file auto-updates (cron, daily at 04:00) — default `Y`.
+4. LAN subnet confirmation: the script detects the subnet from the router configuration (e.g. `192.168.1.0/24`) and asks whether it is correct (default: yes). You can enter the subnet manually if needed.
+5. Install `dnscrypt-proxy2` — recommended.
+6. Install `nfqws2`.
+7. Xray configuration: folder `/etc/xray/confs` or a single file `/etc/xray/config.json`.
+8. LuCI integration — the «Xray TProxy» page with per-device policies (default `Y`). Without it, no per-device policies are configured and all device traffic goes through the proxy by the common routing rules.
+9. Enable geo file auto-updates (cron, daily at 04:00) — default `Y`.
 
 After installation, edit the connection parameters in `/etc/xray/confs/04_outbounds.json` (it contains a template with `YOUR_UUID`, `YOUR_PBK`, `YOUR_SNI`, `YOUR_SID`, `YOUR_HOST`, `YOUR_HOST_IP`, `YOUR_SPX`) and start the service:
 
@@ -42,17 +47,45 @@ Logs: `/var/log/xray/access.log`, `/var/log/xray/error.log`.
 |---|---|
 | `/usr/bin/xray` | Xray core (downloaded from GitHub Releases for the router's architecture) |
 | `/etc/init.d/xray-tproxy` | procd init script: config check, modules, policy routing, nft rules, Xray start |
-| `/etc/xray/tproxy.nft` | nftables rules: TPROXY TCP+UDP on port `12345` for `br-lan` / `192.168.1.0/24`, exclusions for private subnets, mark handling |
+| `/etc/xray/tproxy.nft` | nftables rules: TPROXY TCP+UDP on port `12345` for the detected LAN subnet and interface (default `br-lan` / `192.168.1.0/24`), exclusions for private subnets, mark handling |
 | `/etc/config/xray` | UCI config: `confdir` / `conffiles`, `datadir`, format |
-| `/etc/xray/confs/0{1..6}_*.json` | Xray configuration: logs, DNS (`127.0.0.53`), `dokodemo-door` inbound with TPROXY, VLESS+REALITY+xHTTP outbound, routing, policy |
+| `/etc/xray/confs/0{1..6}_*.json` | Xray configuration: logs, DNS (`127.0.0.53`), `dokodemo-door` inbounds with TPROXY (main `:12345`, force-proxy `:12346`, block `:12348`), VLESS+REALITY+xHTTP outbound, routing, policy |
 | `/usr/share/xray/` | geo files: `geoip_v2fly.dat`, `geosite_v2fly.dat`, `geoip_zkeenip.dat`, `geosite_zkeen.dat` |
 | `/var/log/xray/` | access and error logs |
 | `/var/log/xray-geoupdate.log` | log of automatic geo file updates (cron job) |
 | `/etc/dnscrypt-proxy2/dnscrypt-proxy.toml` | dnscrypt-proxy2 config (DoH: Google/Cloudflare, listens on `127.0.0.53:53`) |
 | `/etc/config/dhcp` | configured via `uci` when `dnscrypt-proxy2` is enabled: `noresolv=1`, `server 127.0.0.53`, `cachesize=0`. If dnscrypt is not used, it is left unchanged, dnsmasq listens and sends DNS requests itself |
 | `/etc/xray/config.json` | assembled automatically from the `/etc/xray/confs/*.json` templates (only when the "single file" mode is chosen, not the folder mode) |
+| `/usr/sbin/xray-tproxy-apply` | rebuilds nftables rules from the per-device policies in UCI (reloads nft without restarting Xray) |
+| `/www/cgi-bin/xray-tproxy-apply` | CGI endpoint for the «Save & apply» button on the LuCI page |
+| `/etc/hotplug.d/dhcp/99-xray-tproxy` | auto-adds new DHCP clients to the xray policy (the `auto_add` flag) |
+| `/usr/share/luci/menu.d/xray-tproxy.json`, `/usr/share/rpcd/acl.d/xray-tproxy.json`, `/www/luci-static/resources/view/xray-tproxy/overview.js` | the LuCI «Xray TProxy» page: device list, policies, auto-add flag |
 
 Routing in the config: ads and analytics → `block`, RU/YouTube and torrent → `direct`, everything else → `proxy`.
+
+In addition, the config contains static rules for the device policies: traffic from `block-in` (`:12348`) always goes to `block`; traffic from devices with the «proxy» policy (`force-proxy-in`, `:12346`) goes through the same routing rules as devices without a policy (ads → `block`, RU/YouTube and torrent → `direct`, everything else → `proxy` on the VPS).
+
+## LuCI: device policies
+
+During installation (default: yes) the LuCI page **«Xray TProxy»** is installed (an analog of the Keenetic/XKeen «policies»):
+
+- a list of all devices that received a DHCP address (MAC, IP, name);
+- a policy for each device: **via proxy (VPS)**, **direct** or **block** — stored in UCI (`xray device`);
+- the mechanism is the same as in XKeen: the Xray config (`05_routing.json` / `config.json`) is **not modified** when a policy changes. The policy is implemented with nftables rules that steer the device's traffic to the right inbound:
+  - **via proxy** → `force-proxy-in` (`:12346`) — through the Xray core with the full set of routing rules: ads → `block`, RU/YouTube and torrent → `direct`, everything else → `proxy` (VPS);
+  - **direct** → traffic bypasses tproxy and follows the normal routing;
+  - **block** → `block-in` (`:12348`) — blackhole;
+  - no policy → the main inbound `:12345` with the same routing rules;
+- the «Save & apply» button only reloads the nftables rules (`/usr/sbin/xray-tproxy-apply`) — applied instantly, without restarting Xray;
+- **auto-add flag**: new devices are automatically added to the policy with the chosen default policy (implemented via a dhcp hotplug script). The flag is stored in `/etc/config/xray` (`option auto_add '1'` / `'0'`, default policy — `option auto_add_policy`) and can be disabled on the same LuCI page.
+
+Devices without an individual policy follow the common routing rules (ads → `block`, RU/YouTube/torrent → `direct`, everything else → `proxy`).
+
+You can rebuild the rules manually:
+
+```sh
+/usr/sbin/xray-tproxy-apply
+```
 
 ## Automatic geodat file updates
 
@@ -106,5 +139,6 @@ rm -rf /etc/xray/confs /etc/xray/config.json
 
 ## Notes
 
-- The LAN subnet and interface are hardcoded in `/etc/xray/tproxy.nft` as `br-lan` / `192.168.1.0/24` — edit the file before running if your network layout differs.
+- The LAN subnet and interface are detected automatically from the router configuration (`uci network.lan`) and confirmed during installation; you can enter the subnet manually if needed.
+- The script targets vanilla OpenWrt; other OpenWrt builds (forks, vendor firmware) are not guaranteed to work.
 - TPROXY port is `12345`, the proxy traffic mark is `0x100`, outgoing Xray sockets are marked `255`.

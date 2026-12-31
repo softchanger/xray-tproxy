@@ -472,6 +472,12 @@ remove_xray_tproxy() {
     rm -rf /var/log/xray
     rm -f /etc/xray/tproxy.nft
     rm -f /etc/config/xray
+    rm -f /etc/hotplug.d/dhcp/99-xray-tproxy
+    rm -f /usr/sbin/xray-tproxy-apply
+    rm -f /www/cgi-bin/xray-tproxy-apply
+    rm -f /usr/share/luci/menu.d/xray-tproxy.json
+    rm -f /usr/share/rpcd/acl.d/xray-tproxy.json
+    rm -rf /www/luci-static/resources/view/xray-tproxy
     rm -rf /tmp/xray-install /tmp/xray-gh-release.json
 
     # 4. Удалить /etc/xray, если там ничего не осталось.
@@ -779,6 +785,94 @@ else
         print_warning "Пропущено добавление IPv4 прокси-сервера в исключение роутинга."
     fi
 fi
+
+# -------------------- Определение LAN-подсети роутера --------------------
+
+# Подсеть и интерфейс LAN берутся из конфигурации network (uci), чтобы правила
+# TPROXY подходили к любой схеме сети, а не только к 192.168.1.0/24.
+lan_ifname="$(uci -q get network.lan.device 2>/dev/null)"
+[ -n "$lan_ifname" ] || lan_ifname="br-lan"
+
+lan_ipaddr="$(uci -q get network.lan.ipaddr 2>/dev/null)"
+lan_netmask="$(uci -q get network.lan.netmask 2>/dev/null)"
+
+# Префикс маски: 255.255.255.0 -> 24.
+mask_to_prefix() {
+    _n=0
+    for _octet in $(printf '%s' "$1" | tr '.' ' '); do
+        case "$_octet" in
+            255) _n=$((_n + 8)) ;;
+            254) _n=$((_n + 7)) ;;
+            252) _n=$((_n + 6)) ;;
+            248) _n=$((_n + 5)) ;;
+            240) _n=$((_n + 4)) ;;
+            224) _n=$((_n + 3)) ;;
+            192) _n=$((_n + 2)) ;;
+            128) _n=$((_n + 1)) ;;
+            0)   : ;;
+            *)   return 1 ;;
+        esac
+    done
+    printf '%s' "$_n"
+}
+
+# Адрес сети = IP AND маска (целочисленная арифметика BusyBox ash это умеет).
+lan_subnet=""
+if [ -n "$lan_ipaddr" ] && [ -n "$lan_netmask" ]; then
+    _old_ifs="$IFS"
+    IFS=.
+    set -- $lan_ipaddr
+    _ip_a="$1"; _ip_b="$2"; _ip_c="$3"; _ip_d="$4"
+    set -- $lan_netmask
+    _m_a="$1"; _m_b="$2"; _m_c="$3"; _m_d="$4"
+    IFS="$_old_ifs"
+    _prefix="$(mask_to_prefix "$lan_netmask")"
+    if [ -n "$_prefix" ]; then
+        lan_subnet="$((_ip_a & _m_a)).$((_ip_b & _m_b)).$((_ip_c & _m_c)).$((_ip_d & _m_d))/$_prefix"
+    fi
+fi
+
+# Если маску определить не удалось — считаем стандартную /24.
+if [ -z "$lan_subnet" ] && [ -n "$lan_ipaddr" ]; then
+    lan_subnet="$(printf '%s' "$lan_ipaddr" | awk -F. '{ print $1 "." $2 "." $3 ".0/24" }')"
+fi
+
+[ -n "$lan_subnet" ] || lan_subnet="192.168.1.0/24"
+
+# Проверка CIDR-строки вида 192.168.1.0/24.
+validate_cidr() {
+    _cidr="$1"
+    _net="${_cidr%/*}"
+    _pfx="${_cidr#*/}"
+    [ "$_net" != "$_cidr" ] || return 1
+    [ -n "$_pfx" ] || return 1
+    case "$_pfx" in
+        *[!0-9]*) return 1 ;;
+    esac
+    [ "$_pfx" -ge 0 ] 2>/dev/null || return 1
+    [ "$_pfx" -le 32 ] 2>/dev/null || return 1
+    validate_ipv4 "$_net"
+}
+
+printf "\n  Обнаружена LAN-подсеть роутера: ${yellow}%s${reset} (интерфейс ${yellow}%s${reset}).\n" "$lan_subnet" "$lan_ifname"
+printf "  Использовать её для правил TPROXY? [Y/n]: "
+read -r lan_confirm
+
+case "$lan_confirm" in
+    n|N)
+        printf "  Введите подсеть LAN вручную (пример: 192.168.1.0/24): "
+        read -r lan_manual
+        if validate_cidr "$lan_manual"; then
+            lan_subnet="$lan_manual"
+            print_success "Подсеть LAN: ${lan_subnet}"
+        else
+            print_warning "Неверный формат — остаётся обнаруженная подсеть ${lan_subnet}"
+        fi
+        ;;
+    *)
+        print_success "Подсеть LAN: ${lan_subnet} (интерфейс ${lan_ifname})"
+        ;;
+esac
 
 # Настраивает dnsmasq (/etc/config/dhcp) на отправку DNS-запросов в dnscrypt-proxy2.
 # Настройка выполняется через uci (а не дописыванием строк в конец файла), чтобы опции
@@ -1326,10 +1420,10 @@ table ip xray_tproxy {
 
        meta mark & 0x00000100 == 0x00000100 meta l4proto udp tproxy ip to :12345 accept
 
-       # LAN devices
-       iifname "br-lan" ip saddr 192.168.1.0/24 meta l4proto tcp tproxy ip to :12345 meta mark set meta mark | 0x100 accept
+       # LAN devices (подсеть и интерфейс определены при установке)
+       iifname "$lan_ifname" ip saddr $lan_subnet meta l4proto tcp tproxy ip to :12345 meta mark set meta mark | 0x100 accept
 
-       iifname "br-lan" ip saddr 192.168.1.0/24 meta l4proto udp tproxy ip to :12345 meta mark set meta mark | 0x100 accept
+       iifname "$lan_ifname" ip saddr $lan_subnet meta l4proto udp tproxy ip to :12345 meta mark set meta mark | 0x100 accept
    }
 
    chain output {
@@ -1383,6 +1477,8 @@ case "$xray_conf_choice" in
         cat > /etc/config/xray <<'EOF'
 config xray 'enabled'
 	option enabled '1'
+	option auto_add '1'
+	option auto_add_policy 'proxy'
 
 config xray 'config'
 #    option confdir '/etc/xray/confs'
@@ -1398,6 +1494,8 @@ EOF
         cat > /etc/config/xray <<'EOF'
 config xray 'enabled'
 	option enabled '1'
+	option auto_add '1'
+	option auto_add_policy 'proxy'
 
 config xray 'config'
 	option confdir '/etc/xray/confs'
@@ -1407,6 +1505,23 @@ config xray 'config'
 	option format 'json'
 EOF
         print_success "Конфигурация Xray записана в /etc/config/xray (папка: /etc/xray/confs)."
+        ;;
+esac
+
+# -------------------- Интеграция с LuCI --------------------
+
+printf "\n  Установить интеграцию с LuCI — страницу «Xray TProxy» с политиками для устройств? [Y/n]: "
+read -r luci_choice
+[ -z "$luci_choice" ] && luci_choice="y"
+
+case "$luci_choice" in
+    n|N)
+        luci_integration=0
+        print_warning "Интеграция с LuCI пропущена: политики по устройствам не настраиваются, весь трафик устройств идёт через прокси по общим правилам роутинга."
+        ;;
+    *)
+        luci_integration=1
+        print_success "Интеграция с LuCI будет установлена."
         ;;
 esac
 
@@ -1495,6 +1610,42 @@ cat > /etc/xray/confs/03_inbounds.json <<'EOF'
          "tls"
        ]
      }
+   },
+   {
+     "tag": "force-proxy-in",
+     "port": 12346,
+     "protocol": "dokodemo-door",
+     "settings": {
+       "network": "tcp,udp",
+       "followRedirect": true
+     },
+     "streamSettings": {
+       "sockopt": {
+         "tproxy": "tproxy"
+       }
+     },
+     "sniffing": {
+       "enabled": true,
+       "routeOnly": true,
+       "destOverride": [
+         "http",
+         "tls"
+       ]
+     }
+   },
+   {
+     "tag": "block-in",
+     "port": 12348,
+     "protocol": "dokodemo-door",
+     "settings": {
+       "network": "tcp,udp",
+       "followRedirect": true
+     },
+     "streamSettings": {
+       "sockopt": {
+         "tproxy": "tproxy"
+       }
+     }
    }
  ]
 }
@@ -1573,10 +1724,17 @@ cat > /etc/xray/confs/05_routing.json <<'EOF'
        "process": ["dnscrypt-proxy"],
        "outboundTag": "direct"
      },
-//  Block (ads and analytics)
+//  Blocked devices (политика «block» в LuCI)
      {
        "type": "field",
-       "inboundTag": ["tproxy-in"],
+       "inboundTag": ["block-in"],
+       "outboundTag": "block"
+     },
+//  Block (ads and analytics) — для устройств с политикой «proxy» (force-proxy-in)
+//  и для устройств без политики (tproxy-in)
+     {
+       "type": "field",
+       "inboundTag": ["tproxy-in", "force-proxy-in"],
        "outboundTag": "block",
        "domain": [
          "appcenter.ms",
@@ -1584,10 +1742,10 @@ cat > /etc/xray/confs/05_routing.json <<'EOF'
        ]
      },
 
-//  Direct connection | Domains (only geosite)
+//  Direct connection | Domains (only geosite) — и для политики «proxy», и без политики
      {
        "type": "field",
-       "inboundTag": ["tproxy-in"],
+       "inboundTag": ["tproxy-in", "force-proxy-in"],
        "outboundTag": "direct",
        "domain": [
          //  GEOSITE RU
@@ -1603,7 +1761,7 @@ cat > /etc/xray/confs/05_routing.json <<'EOF'
 // Direct connection | IPs (only geoip)
      {
        "type": "field",
-       "inboundTag": ["tproxy-in"],
+       "inboundTag": ["tproxy-in", "force-proxy-in"],
        "outboundTag": "direct",
        "ip": [
          // GEOIP RU
@@ -1618,15 +1776,15 @@ cat > /etc/xray/confs/05_routing.json <<'EOF'
 //  Direct connection | Torrent
      {
        "type": "field",
-       "inboundTag": ["tproxy-in"],
+       "inboundTag": ["tproxy-in", "force-proxy-in"],
        "outboundTag": "direct",
        "protocol": ["bittorrent"]
      },
 
-//  VPS connection (everything else)
+//  VPS connection (everything else) — устройства с политикой «proxy» и без политики
      {
        "type": "field",
-       "inboundTag": ["tproxy-in"],
+       "inboundTag": ["tproxy-in", "force-proxy-in"],
        "outboundTag": "proxy"
      }
    ]
@@ -1652,6 +1810,457 @@ print_success "Конфигурационные файлы Xray созданы �
 if [ "$xray_use_confdir" -eq 0 ]; then
     printf "\n  Создаём ${yellow}/etc/xray/config.json${reset} из шаблонов...\n"
     build_xray_config_json
+fi
+
+# -------------------- Интеграция LuCI: политики устройств, автодобавление --------------------
+
+if [ "$luci_integration" -eq 1 ]; then
+    print_info "Устанавливаем интеграцию с LuCI и политики устройств..."
+
+    mkdir -p /usr/sbin /www/cgi-bin /etc/hotplug.d/dhcp
+    mkdir -p /usr/share/luci/menu.d /usr/share/rpcd/acl.d
+    mkdir -p /www/luci-static/resources/view/xray-tproxy
+
+    # Параметры сети сохраняем в UCI — xray-tproxy-apply пересобирает
+    # nft-правила по ним при смене политик устройств.
+    uci -q set xray.enabled.lan_ifname "$lan_ifname"
+    uci -q set xray.enabled.lan_subnet "$lan_subnet"
+    uci -q set xray.enabled.proxy_ipv4 "${proxy_ipv4}"
+    uci -q commit xray
+
+    # --- /usr/sbin/xray-tproxy-apply: пересборка роутинга по политикам устройств ---
+    cat > /usr/sbin/xray-tproxy-apply <<'APPLY_EOF'
+#!/bin/sh
+# ============================================================
+# xray-tproxy-apply — пересборка правил nftables по политикам устройств
+# из UCI (секции xray device).
+#
+# Конфиг Xray (05_routing.json / config.json) НЕ изменяется: политика
+# устройства реализуется перенаправлением его трафика в нужный inbound
+# (по образцу XKeen):
+#   proxy  -> force-proxy-in (:12346) — через ядро Xray со всем набором правил
+#            роутинга (реклама -> block, RU/YouTube -> direct, остальное -> VPS)
+#   direct -> мимо tproxy (прямая маршрутизация)
+#   block  -> block-in (:12348) — blackhole
+#   без политики -> общие правила роутинга (:12345)
+#
+# Вызывается:
+#   - LuCI (кнопка «Сохранить и применить» через CGI);
+#   - dhcp-hotplug'ом при появлении новых устройств;
+#   - вручную: /usr/sbin/xray-tproxy-apply [--no-reload]
+# ============================================================
+
+TPROXY_NFT="/etc/xray/tproxy.nft"
+RELOAD=1
+[ "$1" = "--no-reload" ] && RELOAD=0
+
+mkdir -p /etc/xray
+
+# Параметры сети, сохранённые при установке в /etc/config/xray
+LAN_IFNAME="$(uci -q get xray.enabled.lan_ifname 2>/dev/null)"
+[ -n "$LAN_IFNAME" ] || LAN_IFNAME="br-lan"
+LAN_SUBNET="$(uci -q get xray.enabled.lan_subnet 2>/dev/null)"
+[ -n "$LAN_SUBNET" ] || LAN_SUBNET="192.168.1.0/24"
+PROXY_IPV4="$(uci -q get xray.enabled.proxy_ipv4 2>/dev/null)"
+
+# Исключения (приватные/служебные сети) + IPv4 прокси-сервера при наличии
+EXCLUDES="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4, 255.255.255.255"
+[ -n "$PROXY_IPV4" ] && EXCLUDES="$EXCLUDES, $PROXY_IPV4/32"
+
+# Правила для устройств из UCI: трафик с IP устройства направляется
+# в нужный inbound (XKeen-подход, конфиг Xray не меняется)
+dev_rules=""
+_i=0
+while true; do
+    _sec="$(uci -q show xray 2>/dev/null | sed -n 's|^xray\.\(device[^.=]*\)\..*$|\1|p' | sort -u | sed -n "$((_i + 1))p")"
+    [ -n "$_sec" ] || break
+    _ip="$(uci -q get xray.${_sec}.ip)"
+    _policy="$(uci -q get xray.${_sec}.policy)"
+    _name="$(uci -q get xray.${_sec}.name)"
+    case "$_policy" in
+        proxy|direct|block) : ;;
+        *) _policy="proxy" ;;
+    esac
+    if [ -n "$_ip" ]; then
+        case "$_policy" in
+            proxy)
+                _rules="       iifname \"$LAN_IFNAME\" ip saddr $_ip meta l4proto tcp tproxy ip to :12346 meta mark set meta mark | 0x100 accept
+       iifname \"$LAN_IFNAME\" ip saddr $_ip meta l4proto udp tproxy ip to :12346 meta mark set meta mark | 0x100 accept"
+                ;;
+            direct)
+                _rules="       iifname \"$LAN_IFNAME\" ip saddr $_ip return"
+                ;;
+            block)
+                _rules="       iifname \"$LAN_IFNAME\" ip saddr $_ip meta l4proto tcp tproxy ip to :12348 meta mark set meta mark | 0x100 accept
+       iifname \"$LAN_IFNAME\" ip saddr $_ip meta l4proto udp tproxy ip to :12348 meta mark set meta mark | 0x100 accept"
+                ;;
+        esac
+        dev_rules="${dev_rules}
+       # Устройство: ${_name:-$_ip} (политика: $_policy)
+$_rules"
+    fi
+    _i=$((_i + 1))
+done
+
+cat > "$TPROXY_NFT" <<EOF
+table ip xray_tproxy {
+   chain prerouting {
+       type filter hook prerouting priority mangle + 10; policy accept;
+
+       # Exclude private and reserved destinations
+       ip daddr {
+           $EXCLUDES
+       } return
+
+       # Per-device policies (UCI xray device / LuCI «Xray TProxy»)
+$dev_rules
+
+       # Router-originated packets (already marked)
+       meta mark & 0x00000100 == 0x00000100 meta l4proto tcp tproxy ip to :12345 accept
+
+       meta mark & 0x00000100 == 0x00000100 meta l4proto udp tproxy ip to :12345 accept
+
+       # LAN devices (подсеть и интерфейс определены при установке)
+       iifname "$LAN_IFNAME" ip saddr $LAN_SUBNET meta l4proto tcp tproxy ip to :12345 meta mark set meta mark | 0x100 accept
+
+       iifname "$LAN_IFNAME" ip saddr $LAN_SUBNET meta l4proto udp tproxy ip to :12345 meta mark set meta mark | 0x100 accept
+   }
+
+   chain output {
+       type route hook output priority mangle; policy accept;
+
+       # Do not proxy private and reserved destinations
+       ip daddr {
+           $EXCLUDES
+       } return
+
+       # Xray outbound sockets: mark 255
+       meta mark 0x000000ff return
+
+       # Preserve NFQWS2-marked packets
+       meta mark & 0x40000000 != 0 return
+
+       # Do not mark packets already marked for TProxy
+       meta mark & 0x00000100 != 0 return
+
+       # Mark router-originated TCP and UDP
+       meta l4proto tcp meta mark set meta mark | 0x00000100
+       meta l4proto udp meta mark set meta mark | 0x00000100
+   }
+}
+EOF
+
+if [ "$RELOAD" -eq 1 ]; then
+    # Смена политики применяется сразу: перезагружаем только nftables,
+    # Xray не перезапускается (он уже слушает порты 12345/12346/12348).
+    nft delete table ip xray_tproxy 2>/dev/null
+    nft -f "$TPROXY_NFT" 2>/dev/null || true
+fi
+
+exit 0
+APPLY_EOF
+    chmod +x /usr/sbin/xray-tproxy-apply
+
+    # --- CGI-точка для кнопки LuCI ---
+    cat > /www/cgi-bin/xray-tproxy-apply <<'CGI_EOF'
+#!/bin/sh
+# CGI: пересобирает правила роутинга Xray и перезапускает сервис.
+echo "Content-Type: application/json"
+echo ""
+
+rc=0
+out="$(/usr/sbin/xray-tproxy-apply 2>&1)" || rc=1
+out_esc="$(printf '%s' "$out" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' ')"
+
+if [ "$rc" -eq 0 ]; then
+    printf '{"ok":true,"output":"%s"}\n' "$out_esc"
+else
+    printf '{"ok":false,"output":"%s"}\n' "$out_esc"
+fi
+exit 0
+CGI_EOF
+    chmod +x /www/cgi-bin/xray-tproxy-apply
+
+    # --- dhcp-hotplug: автодобавление новых устройств в политику ---
+    cat > /etc/hotplug.d/dhcp/99-xray-tproxy <<'HOTPLUG_EOF'
+#!/bin/sh
+# Автодобавление новых DHCP-клиентов в политику xray.
+# Работает, когда в /etc/config/xray включён флаг auto_add (страница LuCI «Xray TProxy»).
+# Вызывается dnsmasq через /usr/lib/dnsmasq/dhcp-script.sh.
+
+[ "$ACTION" = "add" ] || [ "$ACTION" = "bound" ] || [ "$ACTION" = "ack" ] || exit 0
+[ -n "$MAC" ] && [ -n "$IP" ] || exit 0
+
+auto_add="$(uci -q get xray.enabled.auto_add 2>/dev/null)"
+[ "$auto_add" = "1" ] || exit 0
+
+# Устройство уже в политике?
+uci -q show xray 2>/dev/null | grep -qi "mac '${MAC}'" && exit 0
+
+policy="$(uci -q get xray.enabled.auto_add_policy 2>/dev/null)"
+case "$policy" in
+    proxy|direct|block) : ;;
+    *) policy="proxy" ;;
+esac
+
+_sec="$(uci add xray device)"
+uci set xray.${_sec}.mac="$MAC"
+uci set xray.${_sec}.ip="$IP"
+uci set xray.${_sec}.name="${NAME:-${HOSTNAME:-$IP}}"
+uci set xray.${_sec}.policy="$policy"
+uci commit xray
+
+/usr/sbin/xray-tproxy-apply >/dev/null 2>&1
+exit 0
+HOTPLUG_EOF
+    chmod +x /etc/hotplug.d/dhcp/99-xray-tproxy
+
+    # dnsmasq добавляет --dhcp-script только при старте, если обработчики
+    # в /etc/hotplug.d/dhcp уже существуют — перезапускаем, чтобы подхватил.
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+
+    # --- Файлы LuCI ---
+    cat > /usr/share/luci/menu.d/xray-tproxy.json <<'MENU_EOF'
+{
+	"admin/xray-tproxy": {
+		"title": "Xray TProxy",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "xray-tproxy/overview"
+		}
+	}
+}
+MENU_EOF
+
+    cat > /usr/share/rpcd/acl.d/xray-tproxy.json <<'ACL_EOF'
+{
+	"xray-tproxy": {
+		"description": "Xray TProxy: devices, policies and auto-add",
+		"read": {
+			"uci": [ "xray" ],
+			"ubus": {
+				"dhcp": [ "v4leaselist", "v6leaselist" ],
+				"file": {
+					"read": [ "/tmp/dhcp.leases" ]
+				}
+			}
+		},
+		"write": {
+			"uci": [ "xray" ]
+		}
+	}
+}
+ACL_EOF
+
+    cat > /www/luci-static/resources/view/xray-tproxy/overview.js <<'VIEW_EOF'
+'use strict';
+'require view';
+'require ui';
+'require uci';
+'require fs';
+'require rpc';
+
+var callLeases = rpc.declare({
+	object: 'dhcp',
+	method: 'v4leaselist',
+	expect: { leases: [] }
+});
+
+var POLICIES = [
+	['proxy', 'Через прокси (VPS)'],
+	['direct', 'Напрямую (direct)'],
+	['block', 'Блоковать (block)']
+];
+
+function normMac(mac) {
+	return String(mac || '').toLowerCase();
+}
+
+function parseLeasesFile(text) {
+	var out = [];
+	String(text || '').split('\n').forEach(function (line) {
+		var p = line.trim().split(/\s+/);
+		if (p.length >= 4 && p[0])
+			out.push({ mac: p[1], ip: p[2], name: p[3] === '*' ? '' : p[3] });
+	});
+	return out;
+}
+
+return view.extend({
+	load: function () {
+		var leases = callLeases().then(function (res) {
+			return (res && res.leases) || [];
+		}).catch(function () {
+			// Резервный источник — файл lease'ов dnsmasq напрямую.
+			return fs.read('/tmp/dhcp.leases').then(parseLeasesFile, function () { return []; });
+		});
+
+		return Promise.all([uci.load('xray'), leases]);
+	},
+
+	render: function (data) {
+		var x = data[0];
+		var leases = data[1] || [];
+
+		// Известные устройства из UCI: mac -> имя секции
+		var known = {};
+		x.sections.forEach(function (name) {
+			if (x.get(name, '.type') !== 'device') return;
+			known[normMac(x.get(name, 'mac'))] = name;
+		});
+
+		// Строки таблицы: активные DHCP-lease'ы + устройства из UCI без активного lease'а
+		var rows = [];
+		var seen = {};
+		leases.forEach(function (l) {
+			var mac = normMac(l.mac);
+			if (!mac || seen[mac]) return;
+			seen[mac] = true;
+			rows.push({ mac: mac, ip: l.ip || '', name: l.name || '', sec: known[mac] || '' });
+		});
+		x.sections.forEach(function (name) {
+			if (x.get(name, '.type') !== 'device') return;
+			var mac = normMac(x.get(name, 'mac'));
+			if (mac && seen[mac]) return;
+			rows.push({ mac: mac, ip: x.get(name, 'ip') || '', name: x.get(name, 'name') || '', sec: name });
+		});
+
+		var autoAdd = x.get('enabled', 'auto_add') === '1';
+		var autoPolicy = x.get('enabled', 'auto_add_policy') || 'proxy';
+
+		var mkSelect = function (current) {
+			return E('select', POLICIES.map(function (o) {
+				return E('option', { value: o[0], selected: o[0] === current }, o[1]);
+			}));
+		};
+
+		var entries = [];
+
+		var table = E('table', { 'class': 'table' });
+		var tbody = E('tbody');
+		table.appendChild(tbody);
+		tbody.appendChild(E('tr', { 'class': 'tr table-titles' }, [
+			E('th', { 'class': 'th' }, 'MAC-адрес'),
+			E('th', { 'class': 'th' }, 'IP-адрес'),
+			E('th', { 'class': 'th' }, 'Имя устройства'),
+			E('th', { 'class': 'th' }, 'Политика xray'),
+			E('th', { 'class': 'th' }, '')
+		]));
+
+		rows.forEach(function (r) {
+			var policy = r.sec ? (x.get(r.sec, 'policy') || 'proxy') : 'proxy';
+			var sel = mkSelect(policy);
+			var entry = { mac: r.mac, ip: r.ip, name: r.name, sec: r.sec, sel: sel, tr: null };
+
+			var removeBtn = E('button', {
+				'class': 'btn cbi-button-remove',
+				click: function () {
+					if (!entry.sec) {
+						ui.addNotification(null, E('p', 'Устройство ещё не добавлено в политику — нечего удалять.'));
+						return;
+					}
+					uci.remove('xray', entry.sec);
+					entry.sec = '';
+					if (entry.tr) entry.tr.parentNode.removeChild(entry.tr);
+					ui.addNotification(null, E('p', 'Устройство удалено из политики. Нажмите «Сохранить и применить».'));
+				}
+			}, 'Удалить');
+
+			entry.tr = E('tr', { 'class': 'tr' }, [
+				E('td', { 'class': 'td left' }, entry.mac || '—'),
+				E('td', { 'class': 'td left' }, entry.ip || '—'),
+				E('td', { 'class': 'td left' }, entry.name || '—'),
+				E('td', { 'class': 'td left' }, sel),
+				E('td', { 'class': 'td right' }, removeBtn)
+			]);
+
+			tbody.appendChild(entry.tr);
+			entries.push(entry);
+		});
+
+		if (!rows.length) {
+			tbody.appendChild(E('tr', {}, E('td', { 'class': 'td left', 'colspan': 5 },
+				'Устройства не найдены. Убедитесь, что DHCP-сервер (dnsmasq) запущен, и обновите страницу.')));
+		}
+
+		var autoAddCb = E('input', { type: 'checkbox' });
+		autoAddCb.checked = autoAdd;
+		var autoPolicySel = mkSelect(autoPolicy);
+
+		var saveBtn = E('button', {
+			'class': 'btn cbi-button-action',
+			click: function () {
+				entries.forEach(function (e) {
+					if (!e.sec) e.sec = uci.add('xray', 'device');
+					uci.set('xray', e.sec, 'mac', e.mac);
+					uci.set('xray', e.sec, 'ip', e.ip);
+					uci.set('xray', e.sec, 'name', e.name);
+					uci.set('xray', e.sec, 'policy', e.sel.value);
+				});
+
+				uci.set('xray', 'enabled', 'auto_add', autoAddCb.checked ? '1' : '0');
+				uci.set('xray', 'enabled', 'auto_add_policy', autoPolicySel.value);
+
+				saveBtn.disabled = true;
+
+				return uci.save().then(function () {
+					return fetch('/cgi-bin/xray-tproxy-apply');
+				}).then(function (res) {
+					return res.json().catch(function () { return { ok: res.ok }; });
+				}).then(function (json) {
+					if (json && json.ok === false)
+						throw new Error(json.output || 'неизвестная ошибка');
+					ui.addNotification(null, E('p', 'Политика сохранена и применена.'));
+					setTimeout(function () { window.location.reload(); }, 800);
+				}).catch(function (err) {
+					ui.addNotification(null, E('p', 'Ошибка: ' + err.message), 'error');
+				}).finally(function () {
+					saveBtn.disabled = false;
+				});
+			}
+		}, 'Сохранить и применить');
+
+		var refreshBtn = E('button', {
+			'class': 'btn',
+			click: function () { window.location.reload(); }
+		}, 'Обновить список устройств');
+
+		return E('div', {}, [
+			E('h2', {}, 'Xray TProxy — политики устройств'),
+			E('p', {}, [
+				'Каждому устройству сети можно назначить политику: ',
+				E('b', {}, 'через прокси'), ' (VPS), ',
+				E('b', {}, 'напрямую'), ' или ',
+				E('b', {}, 'блокировать'), '. ',
+				'Устройства без политики идут по общим правилам роутинга Xray (по умолчанию — через прокси).'
+			]),
+			E('div', { style: 'margin-bottom:1em' }, [saveBtn, ' ', refreshBtn]),
+			table,
+			E('h3', {}, 'Новые устройства'),
+			E('p', {}, [
+				autoAddCb, ' автоматически добавлять новые устройства (DHCP) в политику с политикой по умолчанию: ',
+				autoPolicySel
+			]),
+			E('p', {}, [
+				'Флаг автодобавления хранится в /etc/config/xray (option auto_add) и выключается на этой же странице. ',
+				'Изменения вступают в силу после нажатия «Сохранить и применить».'
+			])
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});
+VIEW_EOF
+
+    # Пересобираем nft-правила под обнаруженную подсеть (без перезагрузки таблицы).
+    /usr/sbin/xray-tproxy-apply --no-reload >/dev/null 2>&1 || true
+
+    print_success "Интеграция с LuCI установлена: страница «Xray TProxy» (меню LuCI)."
+else
+    print_info "Интеграция с LuCI пропущена — политики по устройствам не настраиваются."
 fi
 
 # -------------------- Проверка init-скрипта --------------------
@@ -1690,6 +2299,10 @@ fi
 
 if [ "$dnscrypt_installed" -eq 1 ]; then
     printf "  dnscrypt:    /etc/dnscrypt-proxy2/dnscrypt-proxy.toml (включён)\n"
+fi
+
+if [ "$luci_integration" -eq 1 ]; then
+    printf "  LuCI:        страница «Xray TProxy»: политики устройств и автодобавление новых (флаг auto_add в /etc/config/xray).\n"
 fi
 
 printf "\n  Отредактируйте конфигурацию Xray по адресу:\n"
