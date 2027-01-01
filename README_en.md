@@ -54,7 +54,7 @@ Logs: `/var/log/xray/access.log`, `/var/log/xray/error.log`.
 | `/var/log/xray/` | access and error logs |
 | `/var/log/xray-geoupdate.log` | log of automatic geo file updates (cron job) |
 | `/etc/dnscrypt-proxy2/dnscrypt-proxy.toml` | dnscrypt-proxy2 config (DoH: Google/Cloudflare, listens on `127.0.0.53:53`) |
-| `/etc/config/dhcp` | configured via `uci` when `dnscrypt-proxy2` is enabled: `noresolv=1`, `server 127.0.0.53`, `cachesize=0`. If dnscrypt is not used, it is left unchanged, dnsmasq listens and sends DNS requests itself |
+| `/etc/config/dhcp` | configured via `uci` when `dnscrypt-proxy2` is enabled: `noresolv=1`, `server 127.0.0.53`, `cachesize=0` — but only if dnscrypt-proxy2 actually started and listens on `127.0.0.53:53` (otherwise the network DNS server is not switched and plain dnsmasq stays in place). If dnscrypt is not used, it is left unchanged, dnsmasq listens and sends DNS requests itself |
 | `/etc/xray/config.json` | assembled automatically from the `/etc/xray/confs/*.json` templates (only when the "single file" mode is chosen, not the folder mode) |
 | `/usr/sbin/xray-tproxy-apply` | rebuilds nftables rules from the per-device policies in UCI (reloads nft without restarting Xray) |
 | `/www/cgi-bin/xray-tproxy-apply` | CGI endpoint for the «Save & apply» button on the LuCI page |
@@ -141,4 +141,6 @@ rm -rf /etc/xray/confs /etc/xray/config.json
 
 - The LAN subnet and interface are detected automatically from the router configuration (`uci network.lan`) and confirmed during installation; you can enter the subnet manually if needed.
 - The script targets vanilla OpenWrt; other OpenWrt builds (forks, vendor firmware) are not guaranteed to work.
+- Re-running the installer does not silently overwrite your data: the existing `/etc/config/xray` is saved as `/etc/config/xray.bak` and the per-device policies from it are carried over into the new config automatically; existing `/etc/xray/confs/*.json` templates are saved next to themselves as `*.bak`, and in single-file mode `/etc/xray/config.json` is saved as `/etc/xray/config.json.bak`.
+- All components report errors: the installer prints them to the console during installation, and the background parts (init script, `xray-tproxy-apply`, dhcp-hotplug) additionally write to the system journal — on the router view them with `logread | grep xray-tproxy`.
 - TPROXY port is `12345`, the proxy traffic mark is `0x100`, outgoing Xray sockets are marked `255`.

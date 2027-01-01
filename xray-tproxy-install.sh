@@ -204,6 +204,10 @@ build_xray_config_json() {
     _cfg="/etc/xray/config.json"
     _tmp="${_cfg}.tmp.$$"
 
+    # Защита от перезаписи при повторной установке: сохраняем текущий
+    # config.json (мог быть отредактирован пользователем).
+    [ -f "$_cfg" ] && cp -f "$_cfg" "$_cfg.bak" 2>/dev/null
+
     if ! ls /etc/xray/confs/*.json >/dev/null 2>&1; then
         print_warning "Шаблоны в /etc/xray/confs не найдены - ${_cfg} не создан."
         rm -f "$_tmp"
@@ -227,7 +231,11 @@ build_xray_config_json() {
         printf "\n}\n"
     } > "$_tmp" || { rm -f "$_tmp"; return 1; }
 
-    mv -f "$_tmp" "$_cfg"
+    if ! mv -f "$_tmp" "$_cfg"; then
+        print_error "Не удалось переместить ${_tmp} в ${_cfg}."
+        rm -f "$_tmp"
+        return 1
+    fi
     print_success "Шаблон ${_cfg} собран из /etc/xray/confs."
 
     if [ -x /usr/bin/xray ]; then
@@ -294,7 +302,10 @@ update_geodat_files() {
     failed=0
     failed_list=""
 
-    mkdir -p "$target_dir"
+    if ! mkdir -p "$target_dir"; then
+        print_error "Не удалось создать каталог ${target_dir}."
+        return 1
+    fi
 
     if ! command -v jsonfilter >/dev/null 2>&1; then
         ensure_jsonfilter || {
@@ -451,11 +462,17 @@ remove_xray_tproxy() {
     fi
 
     # 1.5. Удалить задачу cron автообновления geo-файлов.
+    #    Перезаписываем crontab только если awk отработал успешно,
+    #    иначе можно обнулить чужие задачи в /etc/crontabs/root.
     if [ -f /etc/crontabs/root ]; then
         tmp="/etc/crontabs/root.xray-tproxy.tmp.$$"
-        awk 'index($0, "--update-geodat") == 0' /etc/crontabs/root > "$tmp" 2>/dev/null
-        mv "$tmp" /etc/crontabs/root 2>/dev/null
-        chmod 644 /etc/crontabs/root 2>/dev/null
+        if awk 'index($0, "--update-geodat") == 0' /etc/crontabs/root > "$tmp" 2>/dev/null; then
+            mv "$tmp" /etc/crontabs/root
+            chmod 644 /etc/crontabs/root 2>/dev/null
+        else
+            rm -f "$tmp"
+            print_warning "Не удалось обновить /etc/crontabs/root — задача автообновления могла остаться."
+        fi
     fi
 
     # 2. Убрать nftables-правила и policy routing.
@@ -688,7 +705,10 @@ install_xray() {
         return 1
     fi
 
-    mkdir -p "$tmp_dir/unpacked"
+    mkdir -p "$tmp_dir/unpacked" || {
+        print_error "Не удалось создать каталог ${tmp_dir}/unpacked."
+        return 1
+    }
 
     if ! do_unzip -o "$tmp_dir/xray.zip" xray \
         -d "$tmp_dir/unpacked" >/dev/null 2>&1; then
@@ -702,7 +722,9 @@ install_xray() {
     fi
 
     # Установка бинарника в /usr/bin (стандартное место для пользовательских демонов в OpenWrt).
-    install -m 0755 "$tmp_dir/unpacked/xray" /usr/bin/xray || return 1
+    # ВАЖНО: в BusyBox OpenWrt нет applet'а install (CONFIG_INSTALL=n), поэтому cp + chmod.
+    cp -f "$tmp_dir/unpacked/xray" /usr/bin/xray || return 1
+    chmod 0755 /usr/bin/xray || return 1
 
     if ! /usr/bin/xray version >/dev/null 2>&1; then
         print_error "Xray не запускается. Возможно, бинарник несовместим с архитектурой."
@@ -735,8 +757,8 @@ mkdir -p /etc/xray/confs || exit 1
 mkdir -p /usr/share/xray || exit 1
 mkdir -p /var/log/xray || exit 1
 
-touch /var/log/xray/access.log
-touch /var/log/xray/error.log
+touch /var/log/xray/access.log /var/log/xray/error.log || \
+    print_warning "Не удалось создать файлы логов в /var/log/xray."
 
 print_success "Каталоги успешно созданы."
 
@@ -775,15 +797,13 @@ validate_ipv4() {
     return 0
 }
 
-if [ -n "$proxy_ipv4" ] && validate_ipv4 "$proxy_ipv4"; then
+if [ -z "$proxy_ipv4" ]; then
+    print_warning "Пропущено добавление IPv4 прокси-сервера в исключение роутинга."
+elif validate_ipv4 "$proxy_ipv4"; then
     proxy_ipv4_set=1
     print_success "IPv4 прокси сервера (${proxy_ipv4}) был добавлен в исключение роутинга."
 else
-    if [ -n "$proxy_ipv4" ]; then
-        print_warning "Пропущено добавление IPv4 прокси-сервера в исключение роутинга."
-    else
-        print_warning "Пропущено добавление IPv4 прокси-сервера в исключение роутинга."
-    fi
+    print_warning "Неверный формат IPv4-адреса («${proxy_ipv4}») — пропущено добавление в исключение роутинга."
 fi
 
 # -------------------- Определение LAN-подсети роутера --------------------
@@ -893,9 +913,13 @@ configure_dnsmasq_for_dnscrypt() {
     uci -q set "dhcp.@dnsmasq[0].cachesize=0" >/dev/null 2>&1
     uci -q del_list "dhcp.@dnsmasq[0].server=127.0.0.53" >/dev/null 2>&1
     uci -q add_list "dhcp.@dnsmasq[0].server=127.0.0.53" >/dev/null 2>&1
-    uci commit dhcp >/dev/null 2>&1
+    if ! uci commit dhcp >/dev/null 2>&1; then
+        print_error "uci commit dhcp не выполнен — изменения /etc/config/dhcp не сохранены."
+        return 1
+    fi
 
-    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || \
+        print_warning "dnsmasq не перезапустился — настройки DNS применятся после следующего перезапуска dnsmasq."
 
     print_success "dnsmasq настроен: noresolv=1, server=127.0.0.53, cachesize=0."
     return 0
@@ -913,6 +937,7 @@ else
 fi
 
 dnscrypt_installed=0
+dnscrypt_dns_switched=0
 
 case "$dnscrypt_choice" in
     y|Y)
@@ -943,8 +968,8 @@ if [ "$dnscrypt_installed" -eq 1 ]; then
     /etc/init.d/dnscrypt-proxy enable >/dev/null 2>&1 || true
 
     # Пишем конфигурационный файл dnscrypt-proxy2.
-    mkdir -p /etc/dnscrypt-proxy2
-    cat > /etc/dnscrypt-proxy2/dnscrypt-proxy.toml <<'EOF'
+    mkdir -p /etc/dnscrypt-proxy2 || print_error "Не удалось создать каталог /etc/dnscrypt-proxy2."
+    cat > /etc/dnscrypt-proxy2/dnscrypt-proxy.toml <<'EOF' || print_error "Не удалось записать /etc/dnscrypt-proxy2/dnscrypt-proxy.toml."
 server_names = ['google', 'cloudflare']
 
 listen_addresses = ['127.0.0.53:53']
@@ -1061,7 +1086,19 @@ key = ""
 EOF
     print_success "Конфигурация dnscrypt-proxy2 записана в /etc/dnscrypt-proxy2/dnscrypt-proxy.toml."
 
-    configure_dnsmasq_for_dnscrypt
+    # Запускаем dnscrypt-proxy и переключаем на него dnsmasq только если он
+    # действительно слушает 127.0.0.53:53. Иначе все DNS-запросы сети ушли бы
+    # на мёртвый адрес и DNS отвалился бы до следующей перезагрузки.
+    /etc/init.d/dnscrypt-proxy start >/dev/null 2>&1
+    sleep 2
+    if pidof dnscrypt-proxy >/dev/null 2>&1 || netstat -ln 2>/dev/null | grep -q '127\.0\.0\.53:53'; then
+        dnscrypt_dns_switched=1
+        configure_dnsmasq_for_dnscrypt
+    else
+        print_error "dnscrypt-proxy не запустился (или не слушает 127.0.0.53:53)."
+        print_error "DNS не переключали — остаётся обычный dnsmasq, сеть работает как раньше."
+        print_info "Подробности: logread | grep dnscrypt; повторный запуск: /etc/init.d/dnscrypt-proxy start"
+    fi
 else
     print_info "DNS остаётся на dnsmasq: /etc/config/dhcp не изменён (по умолчанию), dnsmasq слушает и сам отправляет запросы."
 fi
@@ -1127,8 +1164,16 @@ case "$nfqws_choice" in
                 }
             else
                 print_info "Установка nfqws2 через apk (OpenWrt 25.xx / snapshot)..."
+                mkdir -p /etc/apk/keys 2>/dev/null
                 wget -O /etc/apk/keys/nfqws2-keenetic.pem "https://nfqws.github.io/nfqws2-keenetic/openwrt/nfqws2-keenetic.pem" 2>/dev/null || true
-                echo "https://nfqws.github.io/nfqws2-keenetic/openwrt/packages.adb" > /etc/apk/repositories.d/nfqws2-keenetic.list
+                #apk читает либо /etc/apk/repositories.d/*.list, либо единый
+                #/etc/apk/repositories — поддерживаем оба варианта.
+                if [ -d /etc/apk/repositories.d ]; then
+                    echo "https://nfqws.github.io/nfqws2-keenetic/openwrt/packages.adb" > /etc/apk/repositories.d/nfqws2-keenetic.list
+                else
+                    grep -qxF "https://nfqws.github.io/nfqws2-keenetic/openwrt/packages.adb" /etc/apk/repositories 2>/dev/null || \
+                        echo "https://nfqws.github.io/nfqws2-keenetic/openwrt/packages.adb" >> /etc/apk/repositories
+                fi
                 apk --update-cache add nfqws2-keenetic || {
                     print_error "Не удалось установить nfqws2 через apk."
                 }
@@ -1203,6 +1248,12 @@ GEODAT_CRON_ENTRY="0 4 * * * \"${XRAY_INSTALLER}\" --update-geodat >> /var/log/x
 xray_geodat_cron_write() {
     [ -n "$XRAY_INSTALLER" ] || return 1
     [ "$GEODAT_AUTOUPDATE" = "1" ] || return 0
+    # Не пишем cron-задачу, если файла установщика нет (например, запуск через
+    # curl | sh): иначе получим ежедневно падающую задачу на несуществующий путь.
+    if [ ! -f "$XRAY_INSTALLER" ]; then
+        logger -t "$NAME" "Автообновление geo-файлов пропущено: файл установщика $XRAY_INSTALLER не найден"
+        return 0
+    fi
 
     local cron_file tmp
     cron_file="/etc/crontabs/root"
@@ -1234,9 +1285,13 @@ xray_geodat_cron_remove() {
     cron_file="/etc/crontabs/root"
     tmp="${cron_file}.xray-tproxy.tmp.$$"
 
-    awk 'index($0, "--update-geodat") == 0' "$cron_file" > "$tmp" 2>/dev/null
-    mv "$tmp" "$cron_file" 2>/dev/null
-    chmod 644 "$cron_file" 2>/dev/null
+    # Перезаписываем crontab только при успешном awk, иначе обнулим чужие задачи.
+    if awk 'index($0, "--update-geodat") == 0' "$cron_file" > "$tmp" 2>/dev/null; then
+        mv "$tmp" "$cron_file" 2>/dev/null
+        chmod 644 "$cron_file" 2>/dev/null
+    else
+        rm -f "$tmp"
+    fi
     return 0
 }
 
@@ -1292,28 +1347,45 @@ start_service() {
 
    if ! "$PROG" run $check_args -test; then
        echo "Xray configuration test failed. Disabling TPROXY." >&2
+       logger -t "$NAME" "Проверка конфигурации Xray не пройдена — TPROXY отключён"
        stop_service
        return 1
    fi
 
    # --- 3. Modules & logs ---
-   modprobe nf_tproxy_ipv4 || return 1
-   modprobe nft_tproxy || return 1
+   modprobe nf_tproxy_ipv4 || {
+       echo "Не удалось загрузить модуль nf_tproxy_ipv4 (modprobe)." >&2
+       logger -t "$NAME" "modprobe nf_tproxy_ipv4 не выполнен"
+       return 1
+   }
+   modprobe nft_tproxy || {
+       echo "Не удалось загрузить модуль nft_tproxy (modprobe)." >&2
+       logger -t "$NAME" "modprobe nft_tproxy не выполнен"
+       return 1
+   }
 
-   mkdir -p /var/log/xray
-   touch /var/log/xray/access.log /var/log/xray/error.log
+   mkdir -p /var/log/xray || echo "Не удалось создать /var/log/xray." >&2
+   touch /var/log/xray/access.log /var/log/xray/error.log || \
+       echo "Не удалось создать файлы логов в /var/log/xray." >&2
 
    # --- 4. Policy routing ---
-   ip route replace local 0.0.0.0/0 dev lo table 100
+   ip route replace local 0.0.0.0/0 dev lo table 100 || {
+       echo "Не удалось добавить маршрут local 0.0.0.0/0 dev lo table 100." >&2
+       logger -t "$NAME" "ip route replace (table 100) не выполнен"
+   }
 
    if ! ip rule show | grep -q "fwmark 0x100/0x100 lookup 100"; then
-       ip rule add pref 100 fwmark 0x100/0x100 lookup 100
+       ip rule add pref 100 fwmark 0x100/0x100 lookup 100 || {
+           echo "Не удалось добавить правило ip rule (fwmark 0x100 lookup 100)." >&2
+           logger -t "$NAME" "ip rule add (fwmark 0x100 lookup 100) не выполнен"
+       }
    fi
 
    # --- 5. nftables rules ---
    nft delete table ip "$NFT_TABLE" 2>/dev/null
    nft -f "$NFT_FILE" || {
        echo "Failed to load $NFT_FILE" >&2
+       logger -t "$NAME" "не удалось загрузить правила из $NFT_FILE"
        stop_service
        return 1
    }
@@ -1356,8 +1428,9 @@ stop_service() {
    # 1. Убираем nft-правила
    nft delete table ip "$NFT_TABLE" 2>/dev/null
 
-   # 2. Чистим policy routing
+   # 2. Чистим policy routing (правило и маршрут в table 100)
    ip rule del fwmark 0x100/0x100 lookup 100 2>/dev/null
+   ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null
 }
 
 reload_service() {
@@ -1467,6 +1540,15 @@ print_success "Правила nftables записаны в /etc/xray/tproxy.nft.
 
 # -------------------- /etc/config/xray --------------------
 
+# Защита от перезаписи при повторной установке: сохраняем существующий
+# /etc/config/xray в .bak (политики устройств перенесём в новый конфиг ниже,
+# после его перезаписи).
+_xray_config_had_backup=0
+if [ -f /etc/config/xray ] && cp -f /etc/config/xray /etc/config/xray.bak 2>/dev/null; then
+    _xray_config_had_backup=1
+    print_info "Существующий /etc/config/xray сохранён в /etc/config/xray.bak."
+fi
+
 printf "\n  Использовать папку с конфигурациями Xray (по умолчанию: Y) или один файл с конфигурацией? [Y/n]: "
 read -r xray_conf_choice
 [ -z "$xray_conf_choice" ] && xray_conf_choice="y"
@@ -1507,6 +1589,18 @@ EOF
         print_success "Конфигурация Xray записана в /etc/config/xray (папка: /etc/xray/confs)."
         ;;
 esac
+
+# Переносим политики устройств (config device) из резервной копии в свежий
+# конфиг, чтобы повторная установка не теряла настройки LuCI.
+if [ "$_xray_config_had_backup" -eq 1 ] && grep -q '^config device' /etc/config/xray.bak 2>/dev/null; then
+    _devs="/tmp/xray-devices.$$"
+    if awk '/^config[ \t]/ { p = ($0 ~ /^config[ \t]+device([ \t]|$)/) } p { print }' \
+            /etc/config/xray.bak > "$_devs" 2>/dev/null && [ -s "$_devs" ]; then
+        cat "$_devs" >> /etc/config/xray
+        print_info "Политики устройств из старого конфига перенесены в новый /etc/config/xray."
+    fi
+    rm -f "$_devs"
+fi
 
 # -------------------- Интеграция с LuCI --------------------
 
@@ -1565,7 +1659,20 @@ print_success "Ядерные модули обработаны."
 
 # -------------------- Конфигурационные файлы Xray в /etc/xray/confs --------------------
 
-cat > /etc/xray/confs/01_log.json <<'EOF'
+# Защита от перезаписи при повторной установке: существующие шаблоны могли
+# быть отредактированы пользователем (реальные UUID/PBK/...) — сохраняем их.
+_xray_confs_backed_up=0
+for _t in /etc/xray/confs/01_log.json /etc/xray/confs/02_dns.json \
+          /etc/xray/confs/03_inbounds.json /etc/xray/confs/04_outbounds.json \
+          /etc/xray/confs/05_routing.json /etc/xray/confs/06_policy.json; do
+    if [ -f "$_t" ] && cp -f "$_t" "$_t.bak" 2>/dev/null; then
+        _xray_confs_backed_up=1
+    fi
+done
+[ "$_xray_confs_backed_up" -eq 1 ] && \
+    print_info "Существующие шаблоны в /etc/xray/confs сохранены рядом как *.bak."
+
+cat > /etc/xray/confs/01_log.json <<'EOF' || print_error "Не удалось записать /etc/xray/confs/01_log.json."
 {
  "log": {
    "access": "/var/log/xray/access.log",
@@ -1576,7 +1683,7 @@ cat > /etc/xray/confs/01_log.json <<'EOF'
 }
 EOF
 
-cat > /etc/xray/confs/02_dns.json <<'EOF'
+cat > /etc/xray/confs/02_dns.json <<'EOF' || print_error "Не удалось записать /etc/xray/confs/02_dns.json."
 {
  "dns": {
    "servers": [
@@ -1586,7 +1693,7 @@ cat > /etc/xray/confs/02_dns.json <<'EOF'
 }
 EOF
 
-cat > /etc/xray/confs/03_inbounds.json <<'EOF'
+cat > /etc/xray/confs/03_inbounds.json <<'EOF' || print_error "Не удалось записать /etc/xray/confs/03_inbounds.json."
 {
  "inbounds": [
    {
@@ -1651,7 +1758,7 @@ cat > /etc/xray/confs/03_inbounds.json <<'EOF'
 }
 EOF
 
-cat > /etc/xray/confs/04_outbounds.json <<'EOF'
+cat > /etc/xray/confs/04_outbounds.json <<'EOF' || print_error "Не удалось записать /etc/xray/confs/04_outbounds.json."
 {
    "outbounds": [
      {
@@ -1714,7 +1821,7 @@ cat > /etc/xray/confs/04_outbounds.json <<'EOF'
 }
 EOF
 
-cat > /etc/xray/confs/05_routing.json <<'EOF'
+cat > /etc/xray/confs/05_routing.json <<'EOF' || print_error "Не удалось записать /etc/xray/confs/05_routing.json."
 {
  "routing": {
    "rules": [
@@ -1792,7 +1899,7 @@ cat > /etc/xray/confs/05_routing.json <<'EOF'
 }
 EOF
 
-cat > /etc/xray/confs/06_policy.json <<'EOF'
+cat > /etc/xray/confs/06_policy.json <<'EOF' || print_error "Не удалось записать /etc/xray/confs/06_policy.json."
 {
  "policy": {
    "levels": {
@@ -1817,19 +1924,23 @@ fi
 if [ "$luci_integration" -eq 1 ]; then
     print_info "Устанавливаем интеграцию с LuCI и политики устройств..."
 
-    mkdir -p /usr/sbin /www/cgi-bin /etc/hotplug.d/dhcp
-    mkdir -p /usr/share/luci/menu.d /usr/share/rpcd/acl.d
-    mkdir -p /www/luci-static/resources/view/xray-tproxy
+    mkdir -p /usr/sbin /www/cgi-bin /etc/hotplug.d/dhcp || \
+        print_error "Не удалось создать каталоги /usr/sbin, /www/cgi-bin, /etc/hotplug.d/dhcp."
+    mkdir -p /usr/share/luci/menu.d /usr/share/rpcd/acl.d || \
+        print_error "Не удалось создать каталоги /usr/share/luci/menu.d, /usr/share/rpcd/acl.d."
+    mkdir -p /www/luci-static/resources/view/xray-tproxy || \
+        print_error "Не удалось создать каталог /www/luci-static/resources/view/xray-tproxy."
 
     # Параметры сети сохраняем в UCI — xray-tproxy-apply пересобирает
     # nft-правила по ним при смене политик устройств.
     uci -q set xray.enabled.lan_ifname "$lan_ifname"
     uci -q set xray.enabled.lan_subnet "$lan_subnet"
     uci -q set xray.enabled.proxy_ipv4 "${proxy_ipv4}"
-    uci -q commit xray
+    uci -q commit xray || \
+        print_warning "Не удалось сохранить параметры сети в /etc/config/xray (uci commit xray)."
 
     # --- /usr/sbin/xray-tproxy-apply: пересборка роутинга по политикам устройств ---
-    cat > /usr/sbin/xray-tproxy-apply <<'APPLY_EOF'
+    cat > /usr/sbin/xray-tproxy-apply <<'APPLY_EOF' || print_error "Не удалось записать /usr/sbin/xray-tproxy-apply."
 #!/bin/sh
 # ============================================================
 # xray-tproxy-apply — пересборка правил nftables по политикам устройств
@@ -1854,7 +1965,11 @@ TPROXY_NFT="/etc/xray/tproxy.nft"
 RELOAD=1
 [ "$1" = "--no-reload" ] && RELOAD=0
 
-mkdir -p /etc/xray
+if ! mkdir -p /etc/xray; then
+    echo "xray-tproxy-apply: не удалось создать /etc/xray." >&2
+    logger -t xray-tproxy "не удалось создать /etc/xray"
+    exit 1
+fi
 
 # Параметры сети, сохранённые при установке в /etc/config/xray
 LAN_IFNAME="$(uci -q get xray.enabled.lan_ifname 2>/dev/null)"
@@ -1862,6 +1977,27 @@ LAN_IFNAME="$(uci -q get xray.enabled.lan_ifname 2>/dev/null)"
 LAN_SUBNET="$(uci -q get xray.enabled.lan_subnet 2>/dev/null)"
 [ -n "$LAN_SUBNET" ] || LAN_SUBNET="192.168.1.0/24"
 PROXY_IPV4="$(uci -q get xray.enabled.proxy_ipv4 2>/dev/null)"
+
+# Простая проверка IPv4 (без ведущих пробелов/мусора), чтобы не генерить
+# невалидные nft-правила из ошибочных значений UCI.
+validate_ipv4() {
+    _v_ip="$1"
+    case "$_v_ip" in
+        ''|*[!0-9.]*) return 1 ;;
+    esac
+    _v_old_ifs="$IFS"
+    IFS=.
+    set -- $_v_ip
+    IFS="$_v_old_ifs"
+    [ $# -eq 4 ] || return 1
+    for _v_o do
+        case "$_v_o" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        [ "$_v_o" -le 255 ] 2>/dev/null || return 1
+    done
+    return 0
+}
 
 # Исключения (приватные/служебные сети) + IPv4 прокси-сервера при наличии
 EXCLUDES="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4, 255.255.255.255"
@@ -1872,8 +2008,13 @@ EXCLUDES="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172
 dev_rules=""
 _i=0
 while true; do
-    _sec="$(uci -q show xray 2>/dev/null | sed -n 's|^xray\.\(device[^.=]*\)\..*$|\1|p' | sort -u | sed -n "$((_i + 1))p")"
+    # Перебираем все секции конфига xray. Имена анонимных секций — вида
+    # cfgXXXXXX (а не «device...»), поэтому фильтр по префиксу не работает:
+    # устройством считаем любую секцию, в которой есть опция mac.
+    _sec="$(uci -q show xray 2>/dev/null | sed -n 's|^xray\.\([^.=]*\)\..*$|\1|p' | sort -u | sed -n "$((_i + 1))p")"
     [ -n "$_sec" ] || break
+    _i=$((_i + 1))
+    [ -n "$(uci -q get xray.${_sec}.mac 2>/dev/null)" ] || continue
     _ip="$(uci -q get xray.${_sec}.ip)"
     _policy="$(uci -q get xray.${_sec}.policy)"
     _name="$(uci -q get xray.${_sec}.name)"
@@ -1881,28 +2022,32 @@ while true; do
         proxy|direct|block) : ;;
         *) _policy="proxy" ;;
     esac
-    if [ -n "$_ip" ]; then
-        case "$_policy" in
-            proxy)
-                _rules="       iifname \"$LAN_IFNAME\" ip saddr $_ip meta l4proto tcp tproxy ip to :12346 meta mark set meta mark | 0x100 accept
+    [ -n "$_ip" ] || continue
+    if ! validate_ipv4 "$_ip"; then
+        echo "xray-tproxy-apply: устройство ${_name:-$_sec} пропущено — некорректный IP: $_ip" >&2
+        continue
+    fi
+    case "$_policy" in
+        proxy)
+            _rules="       iifname \"$LAN_IFNAME\" ip saddr $_ip meta l4proto tcp tproxy ip to :12346 meta mark set meta mark | 0x100 accept
        iifname \"$LAN_IFNAME\" ip saddr $_ip meta l4proto udp tproxy ip to :12346 meta mark set meta mark | 0x100 accept"
-                ;;
-            direct)
-                _rules="       iifname \"$LAN_IFNAME\" ip saddr $_ip return"
-                ;;
-            block)
-                _rules="       iifname \"$LAN_IFNAME\" ip saddr $_ip meta l4proto tcp tproxy ip to :12348 meta mark set meta mark | 0x100 accept
+            ;;
+        direct)
+            _rules="       iifname \"$LAN_IFNAME\" ip saddr $_ip return"
+            ;;
+        block)
+            _rules="       iifname \"$LAN_IFNAME\" ip saddr $_ip meta l4proto tcp tproxy ip to :12348 meta mark set meta mark | 0x100 accept
        iifname \"$LAN_IFNAME\" ip saddr $_ip meta l4proto udp tproxy ip to :12348 meta mark set meta mark | 0x100 accept"
-                ;;
-        esac
-        dev_rules="${dev_rules}
+            ;;
+    esac
+    dev_rules="${dev_rules}
        # Устройство: ${_name:-$_ip} (политика: $_policy)
 $_rules"
-    fi
-    _i=$((_i + 1))
 done
 
-cat > "$TPROXY_NFT" <<EOF
+_tmp_nft="${TPROXY_NFT}.tmp.$$"
+
+cat > "$_tmp_nft" <<EOF
 table ip xray_tproxy {
    chain prerouting {
        type filter hook prerouting priority mangle + 10; policy accept;
@@ -1950,19 +2095,42 @@ $dev_rules
 }
 EOF
 
+if [ ! -s "$_tmp_nft" ]; then
+    echo "xray-tproxy-apply: не удалось записать $_tmp_nft." >&2
+    logger -t xray-tproxy "не удалось записать $_tmp_nft"
+    exit 1
+fi
+
 if [ "$RELOAD" -eq 1 ]; then
     # Смена политики применяется сразу: перезагружаем только nftables,
     # Xray не перезапускается (он уже слушает порты 12345/12346/12348).
+    #
+    # Важно: сначала проверяем новые правила (nft -c) и трогаем рабочую
+    # таблицу только если они валидны. Иначе одна опечатка в UCI полностью
+    # выключила бы TPROXY (таблица удалена, а загружать нечего).
+    if ! nft -c -f "$_tmp_nft" 2>/dev/null; then
+        echo "xray-tproxy-apply: новые правила невалидны — оставлены прежние." >&2
+        logger -t xray-tproxy "новые правила невалидны — оставлены прежние"
+        rm -f "$_tmp_nft"
+        exit 1
+    fi
     nft delete table ip xray_tproxy 2>/dev/null
-    nft -f "$TPROXY_NFT" 2>/dev/null || true
+    if ! nft -f "$_tmp_nft"; then
+        echo "xray-tproxy-apply: не удалось загрузить новые правила." >&2
+        logger -t xray-tproxy "не удалось загрузить новые правила"
+        rm -f "$_tmp_nft"
+        exit 1
+    fi
 fi
 
+mv -f "$_tmp_nft" "$TPROXY_NFT"
 exit 0
 APPLY_EOF
-    chmod +x /usr/sbin/xray-tproxy-apply
+    chmod +x /usr/sbin/xray-tproxy-apply || \
+        print_error "Не удалось выдать права +x на /usr/sbin/xray-tproxy-apply."
 
     # --- CGI-точка для кнопки LuCI ---
-    cat > /www/cgi-bin/xray-tproxy-apply <<'CGI_EOF'
+    cat > /www/cgi-bin/xray-tproxy-apply <<'CGI_EOF' || print_error "Не удалось записать /www/cgi-bin/xray-tproxy-apply."
 #!/bin/sh
 # CGI: пересобирает правила роутинга Xray и перезапускает сервис.
 echo "Content-Type: application/json"
@@ -1979,23 +2147,81 @@ else
 fi
 exit 0
 CGI_EOF
-    chmod +x /www/cgi-bin/xray-tproxy-apply
+    chmod +x /www/cgi-bin/xray-tproxy-apply || \
+        print_error "Не удалось выдать права +x на /www/cgi-bin/xray-tproxy-apply."
 
     # --- dhcp-hotplug: автодобавление новых устройств в политику ---
-    cat > /etc/hotplug.d/dhcp/99-xray-tproxy <<'HOTPLUG_EOF'
+    cat > /etc/hotplug.d/dhcp/99-xray-tproxy <<'HOTPLUG_EOF' || print_error "Не удалось записать /etc/hotplug.d/dhcp/99-xray-tproxy."
 #!/bin/sh
 # Автодобавление новых DHCP-клиентов в политику xray.
 # Работает, когда в /etc/config/xray включён флаг auto_add (страница LuCI «Xray TProxy»).
-# Вызывается dnsmasq через /usr/lib/dnsmasq/dhcp-script.sh.
+#
+# Вызывается dnsmasq через /usr/lib/dnsmasq/dhcp-script.sh. Имена переменных
+# окружения различаются по версиям OpenWrt:
+#   - 21.02+ (procd hotplug-dispatch): ACTION, MACADDR, IPADDR, HOSTNAME;
+#   - более старые сборки:             ACTION, MAC, IP, NAME.
+# Поддерживаются оба варианта. ACTION от dnsmasq: add (новая аренда),
+# update (продление/смена аренды), remove (аренда удалена — игнорируем).
 
-[ "$ACTION" = "add" ] || [ "$ACTION" = "bound" ] || [ "$ACTION" = "ack" ] || exit 0
-[ -n "$MAC" ] && [ -n "$IP" ] || exit 0
+[ -n "$ACTION" ] || exit 0
 
+_mac="${MACADDR:-$MAC}"
+_ip="${IPADDR:-$IP}"
+_host="${HOSTNAME:-$NAME}"
+
+[ -n "$_mac" ] && [ -n "$_ip" ] || exit 0
+
+# Нормализуем MAC в нижний регистр для стабильного сравнения.
+_mac="$(printf '%s' "$_mac" | tr 'A-F' 'a-f')"
+
+case "$ACTION" in
+    add|update) : ;;
+    *) exit 0 ;;
+esac
+
+# Имя устройства: hostname из DHCP, иначе — IP.
+_name="$_host"
+[ "$_name" = "*" ] && _name=""
+[ -n "$_name" ] || _name="$_ip"
+
+# Ищем уже известную секцию с таким MAC. Имена анонимных секций UCI — вида
+# cfgXXXXXX, устройство определяем по наличию опции mac.
+_sec=""
+for _s in $(uci -q show xray 2>/dev/null | sed -n 's|^xray\.\([^.=]*\)\..*$|\1|p' | sort -u); do
+    _m="$(uci -q get xray.${_s}.mac 2>/dev/null)"
+    [ -n "$_m" ] || continue
+    if [ "$(printf '%s' "$_m" | tr 'A-F' 'a-f')" = "$_mac" ]; then
+        _sec="$_s"
+        break
+    fi
+done
+
+if [ -n "$_sec" ]; then
+    # Устройство уже известно: обновляем IP/имя, если аренда изменилась.
+    _cur_ip="$(uci -q get xray.${_sec}.ip 2>/dev/null)"
+    _cur_name="$(uci -q get xray.${_sec}.name 2>/dev/null)"
+    _changed=0
+    if [ "$_cur_ip" != "$_ip" ]; then
+        uci set xray.${_sec}.ip="$_ip"
+        _changed=1
+    fi
+    if [ -z "$_cur_name" ] && [ "$_name" != "$_ip" ]; then
+        uci set xray.${_sec}.name="$_name"
+        _changed=1
+    fi
+    if [ "$_changed" -eq 1 ]; then
+        uci commit xray || logger -t xray-tproxy "uci commit xray не выполнен (обновление устройства $_sec)"
+        if [ -x /usr/sbin/xray-tproxy-apply ]; then
+            /usr/sbin/xray-tproxy-apply >/dev/null 2>&1 || \
+                logger -t xray-tproxy "xray-tproxy-apply завершился с ошибкой (обновление устройства $_sec)"
+        fi
+    fi
+    exit 0
+fi
+
+# Новое устройство: добавляем только при включённом auto_add.
 auto_add="$(uci -q get xray.enabled.auto_add 2>/dev/null)"
 [ "$auto_add" = "1" ] || exit 0
-
-# Устройство уже в политике?
-uci -q show xray 2>/dev/null | grep -qi "mac '${MAC}'" && exit 0
 
 policy="$(uci -q get xray.enabled.auto_add_policy 2>/dev/null)"
 case "$policy" in
@@ -2003,24 +2229,32 @@ case "$policy" in
     *) policy="proxy" ;;
 esac
 
-_sec="$(uci add xray device)"
-uci set xray.${_sec}.mac="$MAC"
-uci set xray.${_sec}.ip="$IP"
-uci set xray.${_sec}.name="${NAME:-${HOSTNAME:-$IP}}"
-uci set xray.${_sec}.policy="$policy"
-uci commit xray
+_new_sec="$(uci add xray device)"
+if [ -z "$_new_sec" ]; then
+    logger -t xray-tproxy "uci add xray device не выполнен (добавление устройства $_mac)"
+    exit 1
+fi
+uci set xray.${_new_sec}.mac="$_mac"
+uci set xray.${_new_sec}.ip="$_ip"
+uci set xray.${_new_sec}.name="$_name"
+uci set xray.${_new_sec}.policy="$policy"
+uci commit xray || logger -t xray-tproxy "uci commit xray не выполнен (добавление устройства $_mac)"
 
-/usr/sbin/xray-tproxy-apply >/dev/null 2>&1
+if [ -x /usr/sbin/xray-tproxy-apply ]; then
+    /usr/sbin/xray-tproxy-apply >/dev/null 2>&1 || \
+        logger -t xray-tproxy "xray-tproxy-apply завершился с ошибкой (добавление устройства $_mac)"
+fi
 exit 0
 HOTPLUG_EOF
-    chmod +x /etc/hotplug.d/dhcp/99-xray-tproxy
+    chmod +x /etc/hotplug.d/dhcp/99-xray-tproxy || \
+        print_error "Не удалось выдать права +x на /etc/hotplug.d/dhcp/99-xray-tproxy."
 
     # dnsmasq добавляет --dhcp-script только при старте, если обработчики
     # в /etc/hotplug.d/dhcp уже существуют — перезапускаем, чтобы подхватил.
     /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
 
     # --- Файлы LuCI ---
-    cat > /usr/share/luci/menu.d/xray-tproxy.json <<'MENU_EOF'
+    cat > /usr/share/luci/menu.d/xray-tproxy.json <<'MENU_EOF' || print_error "Не удалось записать /usr/share/luci/menu.d/xray-tproxy.json."
 {
 	"admin/xray-tproxy": {
 		"title": "Xray TProxy",
@@ -2033,7 +2267,7 @@ HOTPLUG_EOF
 }
 MENU_EOF
 
-    cat > /usr/share/rpcd/acl.d/xray-tproxy.json <<'ACL_EOF'
+    cat > /usr/share/rpcd/acl.d/xray-tproxy.json <<'ACL_EOF' || print_error "Не удалось записать /usr/share/rpcd/acl.d/xray-tproxy.json."
 {
 	"xray-tproxy": {
 		"description": "Xray TProxy: devices, policies and auto-add",
@@ -2053,7 +2287,7 @@ MENU_EOF
 }
 ACL_EOF
 
-    cat > /www/luci-static/resources/view/xray-tproxy/overview.js <<'VIEW_EOF'
+    cat > /www/luci-static/resources/view/xray-tproxy/overview.js <<'VIEW_EOF' || print_error "Не удалось записать /www/luci-static/resources/view/xray-tproxy/overview.js."
 'use strict';
 'require view';
 'require ui';
@@ -2100,14 +2334,14 @@ return view.extend({
 	},
 
 	render: function (data) {
-		var x = data[0];
+		// data[0] — результат uci.load('xray') (кэш uci уже заполнен,
+		// сами данные читаем глобальным объектом uci), lease'ы — data[1].
 		var leases = data[1] || [];
 
 		// Известные устройства из UCI: mac -> имя секции
 		var known = {};
-		x.sections.forEach(function (name) {
-			if (x.get(name, '.type') !== 'device') return;
-			known[normMac(x.get(name, 'mac'))] = name;
+		uci.sections('xray', 'device').forEach(function (s) {
+			if (s.mac) known[normMac(s.mac)] = s['.name'];
 		});
 
 		// Строки таблицы: активные DHCP-lease'ы + устройства из UCI без активного lease'а
@@ -2117,17 +2351,16 @@ return view.extend({
 			var mac = normMac(l.mac);
 			if (!mac || seen[mac]) return;
 			seen[mac] = true;
-			rows.push({ mac: mac, ip: l.ip || '', name: l.name || '', sec: known[mac] || '' });
+			rows.push({ mac: mac, ip: l.ip || '', name: l.name || l.hostname || '', sec: known[mac] || '' });
 		});
-		x.sections.forEach(function (name) {
-			if (x.get(name, '.type') !== 'device') return;
-			var mac = normMac(x.get(name, 'mac'));
+		uci.sections('xray', 'device').forEach(function (s) {
+			var mac = normMac(s.mac);
 			if (mac && seen[mac]) return;
-			rows.push({ mac: mac, ip: x.get(name, 'ip') || '', name: x.get(name, 'name') || '', sec: name });
+			rows.push({ mac: mac || '', ip: s.ip || '', name: s.name || '', sec: s['.name'] });
 		});
 
-		var autoAdd = x.get('enabled', 'auto_add') === '1';
-		var autoPolicy = x.get('enabled', 'auto_add_policy') || 'proxy';
+		var autoAdd = uci.get('xray', 'enabled', 'auto_add') === '1';
+		var autoPolicy = uci.get('xray', 'enabled', 'auto_add_policy') || 'proxy';
 
 		var mkSelect = function (current) {
 			return E('select', POLICIES.map(function (o) {
@@ -2149,7 +2382,7 @@ return view.extend({
 		]));
 
 		rows.forEach(function (r) {
-			var policy = r.sec ? (x.get(r.sec, 'policy') || 'proxy') : 'proxy';
+			var policy = r.sec ? (uci.get('xray', r.sec, 'policy') || 'proxy') : 'proxy';
 			var sel = mkSelect(policy);
 			var entry = { mac: r.mac, ip: r.ip, name: r.name, sec: r.sec, sel: sel, tr: null };
 
@@ -2162,6 +2395,10 @@ return view.extend({
 					}
 					uci.remove('xray', entry.sec);
 					entry.sec = '';
+					// Убираем запись из массива, иначе «Сохранить и применить»
+					// создаст секцию заново.
+					var idx = entries.indexOf(entry);
+					if (idx >= 0) entries.splice(idx, 1);
 					if (entry.tr) entry.tr.parentNode.removeChild(entry.tr);
 					ui.addNotification(null, E('p', 'Устройство удалено из политики. Нажмите «Сохранить и применить».'));
 				}
@@ -2298,7 +2535,11 @@ else
 fi
 
 if [ "$dnscrypt_installed" -eq 1 ]; then
-    printf "  dnscrypt:    /etc/dnscrypt-proxy2/dnscrypt-proxy.toml (включён)\n"
+    if [ "$dnscrypt_dns_switched" -eq 1 ]; then
+        printf "  dnscrypt:    /etc/dnscrypt-proxy2/dnscrypt-proxy.toml (включён, dnsmasq переключён на 127.0.0.53)\n"
+    else
+        printf "  dnscrypt:    /etc/dnscrypt-proxy2/dnscrypt-proxy.toml (установлен, но не запущен — DNS остался на dnsmasq)\n"
+    fi
 fi
 
 if [ "$luci_integration" -eq 1 ]; then
