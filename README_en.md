@@ -56,9 +56,9 @@ Logs: `/var/log/xray/access.log`, `/var/log/xray/error.log`.
 | `/etc/dnscrypt-proxy2/dnscrypt-proxy.toml` | dnscrypt-proxy2 config (DoH: Google/Cloudflare, listens on `127.0.0.53:53`) |
 | `/etc/config/dhcp` | configured via `uci` when `dnscrypt-proxy2` is enabled: `noresolv=1`, `server 127.0.0.53`, `cachesize=0` — but only if dnscrypt-proxy2 actually started and listens on `127.0.0.53:53` (otherwise the network DNS server is not switched and plain dnsmasq stays in place). If dnscrypt is not used, it is left unchanged, dnsmasq listens and sends DNS requests itself |
 | `/etc/xray/config.json` | assembled automatically from the `/etc/xray/confs/*.json` templates (only when the "single file" mode is chosen, not the folder mode) |
-| `/usr/sbin/xray-tproxy-apply` | rebuilds nftables rules from the per-device policies in UCI (reloads nft without restarting Xray) |
+| `/usr/sbin/xray-tproxy-apply` | rebuilds nftables rules from the per-device policies in UCI (reloads nft without restarting Xray). Validates device IPs and the new rules (`nft -c`) before replacing the working ones; on error the old rules are kept |
 | `/www/cgi-bin/xray-tproxy-apply` | CGI endpoint for the «Save & apply» button on the LuCI page |
-| `/etc/hotplug.d/dhcp/99-xray-tproxy` | auto-adds new DHCP clients to the xray policy (the `auto_add` flag) |
+| `/etc/hotplug.d/dhcp/99-xray-tproxy` | auto-adds new DHCP clients to the xray policy (the `auto_add` flag); also updates the IP/name of known devices when their lease changes |
 | `/usr/share/luci/menu.d/xray-tproxy.json`, `/usr/share/rpcd/acl.d/xray-tproxy.json`, `/www/luci-static/resources/view/xray-tproxy/overview.js` | the LuCI «Xray TProxy» page: device list, policies, auto-add flag |
 
 Routing in the config: ads and analytics → `block`, RU/YouTube and torrent → `direct`, everything else → `proxy`.
@@ -76,8 +76,8 @@ During installation (default: yes) the LuCI page **«Xray TProxy»** is installe
   - **direct** → traffic bypasses tproxy and follows the normal routing;
   - **block** → `block-in` (`:12348`) — blackhole;
   - no policy → the main inbound `:12345` with the same routing rules;
-- the «Save & apply» button only reloads the nftables rules (`/usr/sbin/xray-tproxy-apply`) — applied instantly, without restarting Xray;
-- **auto-add flag**: new devices are automatically added to the policy with the chosen default policy (implemented via a dhcp hotplug script). The flag is stored in `/etc/config/xray` (`option auto_add '1'` / `'0'`, default policy — `option auto_add_policy`) and can be disabled on the same LuCI page.
+- the «Save & apply» button only reloads the nftables rules (`/usr/sbin/xray-tproxy-apply`) — applied instantly, without restarting Xray; the new rules are validated before being applied, and if they are invalid the old ones are kept and an error is reported;
+- **auto-add flag**: new devices are automatically added to the policy with the chosen default policy (implemented via a dhcp hotplug script; works with both current and legacy OpenWrt hotplug variable names). When a known device's lease changes (e.g. it gets a new IP), its entry is updated automatically. The flag is stored in `/etc/config/xray` (`option auto_add '1'` / `'0'`, default policy — `option auto_add_policy`) and can be disabled on the same LuCI page.
 
 Devices without an individual policy follow the common routing rules (ads → `block`, RU/YouTube/torrent → `direct`, everything else → `proxy`).
 
@@ -125,7 +125,7 @@ You can also update the geo files manually at any time:
 ./xray-tproxy-install.sh --update-geodat
 ```
 
-Cron requires the `cron` package (`crond`) installed and running — the script tries to enable and start it by itself during installation. If the script is run via `curl | sh` and its path cannot be determined, the cron job is not created — add it to `/etc/crontabs/root` manually using the example above.
+Cron requires the `cron` package (`crond`) installed and running — the script tries to enable and start it by itself during installation. If the script is run via `curl | sh` and its path cannot be determined, the cron job is not created (the init script also won't create a job pointing at a non-existent path) — add it to `/etc/crontabs/root` manually using the example above.
 
 On removal (menu item 2) the cron job is removed automatically.
 
@@ -144,3 +144,20 @@ rm -rf /etc/xray/confs /etc/xray/config.json
 - Re-running the installer does not silently overwrite your data: the existing `/etc/config/xray` is saved as `/etc/config/xray.bak` and the per-device policies from it are carried over into the new config automatically; existing `/etc/xray/confs/*.json` templates are saved next to themselves as `*.bak`, and in single-file mode `/etc/xray/config.json` is saved as `/etc/xray/config.json.bak`.
 - All components report errors: the installer prints them to the console during installation, and the background parts (init script, `xray-tproxy-apply`, dhcp-hotplug) additionally write to the system journal — on the router view them with `logread | grep xray-tproxy`.
 - TPROXY port is `12345`, the proxy traffic mark is `0x100`, outgoing Xray sockets are marked `255`.
+
+## Changelog
+
+### 2027-01-01
+
+Bug-fix release after a full code audit (targeted at current OpenWrt, backward compatible with older releases):
+
+- **DHCP auto-add never worked**: OpenWrt passes `ACTION`/`MACADDR`/`IPADDR`/`HOSTNAME` to hotplug scripts (procd hotplug-dispatch), while the script checked `$MAC`/`$IP`. Both naming variants are now supported; the IP/name of known devices is updated on lease renewal.
+- **Per-device policies were never applied**: anonymous UCI sections are named `cfgXXXXXX`, but the code looked for sections with the `device...` prefix. Device sections are now detected by the presence of the `mac` option.
+- **The LuCI page crashed** (TypeError): `uci.load()` resolves to an array of config names, not a uci object. Switched to `uci.sections('xray', 'device')`; the «Delete» button no longer re-creates the section on save.
+- **Xray core installation failed**: BusyBox on OpenWrt has no `install` applet. Replaced with `cp` + `chmod`.
+- **Data loss on reinstall**: the installer now backs up `/etc/config/xray` (`*.bak`), carries the device policies over into the new config, and backs up the existing conf templates and `config.json`.
+- **`xray-tproxy-apply` could kill TPROXY**: the old code removed the working nft table before loading new rules. Now device IPs are validated and the new rules are checked with `nft -c` first; on error the old rules are kept.
+- **DNS broke right after installation**: `dnscrypt-proxy2` was only enabled, not started, while dnsmasq was already pointed at `127.0.0.53`. Now dnscrypt is started and verified (actually listening on `127.0.0.53:53`) before dnsmasq is switched; otherwise DNS stays on dnsmasq and the error is reported.
+- **Cron entries could wipe other jobs**: `/etc/crontabs/root` is rewritten only if the filter succeeded; no cron job is written for a non-existent installer path.
+- **Error reporting**: background components (init script, `xray-tproxy-apply`, dhcp-hotplug) now log errors to syslog (`logger -t xray-tproxy`); the installer reports failures of directory/file creation, `uci commit` and service restarts.
+- Minor: `stop_service` removes the table-100 route; the apk repository is added via `repositories.d/` or the single `repositories` file depending on the OpenWrt version; clearer message for an invalid proxy IPv4.
